@@ -1775,12 +1775,16 @@ bool cover_load_shared(const char *filepath, int player_w, int player_h, int siz
 }
 
 bool cover_scaled_copy(const cover_image_t *src, int size, cover_image_t *out) {
+	return cover_crop_copy(src, size, size, out);
+}
+
+bool cover_crop_copy(const cover_image_t *src, int w, int h, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
 	raw_image_t raw;
-	if (size <= 0 || !raw_from_cover(src, &raw)) {
+	if (w <= 0 || h <= 0 || !raw_from_cover(src, &raw)) {
 		return false;
 	}
-	bool ok = make_scaled(&raw, size, size, COVER_FIT_COVER, out);
+	bool ok = make_scaled(&raw, w, h, COVER_FIT_COVER, out);
 	raw_free(&raw);
 	if (ok) {
 		out->has_tone = src->has_tone;

@@ -13,6 +13,7 @@
 #include "src/gui/settings/ccsettings.h"
 #include "src/gui/nowplaying/chapters.h"
 #include "src/gui/nowplaying/lyricsearch.h"
+#include "src/gui/wireless/roon.h"
 #include "src/gui/wireless/airplay.h"
 #include "src/gui/bluetooth/airpodspage.h"
 #include "src/gui/settings/appearance.h"
@@ -626,6 +627,7 @@ void gui_init(gui_config_t *cfg) {
 	airpodspage_screen = lv_obj_create(NULL);
 	wifitransfer_screen = lv_obj_create(NULL);
 	airplay_screen = lv_obj_create(NULL);
+	roon_screen = lv_obj_create(NULL);
 	dlna_screen = lv_obj_create(NULL);
 	sonixlink_screen = lv_obj_create(NULL);
 	morepage_screen = lv_obj_create(NULL);
@@ -663,6 +665,7 @@ void gui_init(gui_config_t *cfg) {
 	// page to open on a long press.
 	wifisettings_init(cfg);
 	wifitransfer_page_init(cfg); // after wifisettings: its "no Wi-Fi" row points there
+	roon_page_init(cfg);
 	airplay_page_init(cfg);		 // likewise
 	dlna_page_init(cfg);		 // likewise: its "no Wi-Fi" row points there too
 	sonixlink_page_init(cfg);	 // likewise
@@ -760,7 +763,7 @@ void gui_init(gui_config_t *cfg) {
 		lyricsearch_screen,
 		wireless_screen,
 		wifisettings_screen,
-		btsettings_screen, btaudio_screen,	 airpodspage_screen, airplay_screen,   streaming_screen,
+		btsettings_screen, btaudio_screen,	 airpodspage_screen, airplay_screen, roon_screen, streaming_screen,
 		radiopage_screen,  radiolist_screen, radiosearch_screen,
 		dlna_screen,	   sonixlink_screen,	 morepage_screen,	  gearboypage_screen, metronomepage_screen,
 	};

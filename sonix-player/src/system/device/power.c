@@ -30,6 +30,7 @@
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/device/adb.h"
 #include "src/system/library/library.h"
+#include "src/system/remote/squeezelite.h"
 #include "src/system/remote/airplay.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
@@ -637,7 +638,7 @@ static bool wifi_in_use(void) {
 	// A scan or a connect in flight counts as use: parking the radio out from
 	// under wpa_supplicant mid-association leaves the driver to sort out a
 	// teardown it did not expect.
-	return wifi_busy() || wifi_scan_running() || streaming_playback_active() || airplay_get_enabled() ||
+	return wifi_busy() || wifi_scan_running() || streaming_playback_active() || airplay_get_enabled() || sq_enabled() ||
 		   dlna_get_enabled() || sonixlink_get_enabled() ||
 		   wifitransfer_get_enabled() || qobuzcache_downloading_id() > 0 ||
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
@@ -1740,7 +1741,7 @@ static void power_timer_cb(lv_timer_t *timer) {
 	// The metronome counts as music: a player clicking in a pocket with the
 	// screen dark must not go to sleep under it.
 	bool playing = (audio_get_status() == AUDIO_STATUS_PLAYING) || radio_is_playing() || btreceiver_is_streaming() ||
-				   metronome_running();
+				   metronome_running() || sq_rate();
 	if (playing) {
 		g_last_playing_ms = now;
 	}

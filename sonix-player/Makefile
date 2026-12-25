@@ -275,6 +275,11 @@ build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 
 target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
 
+.PHONY: roon
+roon: $(CROSS_CC)
+	../tools/squeezelite/build.sh target
+	$(MAKE) target
+
 $(TARGET_BIN): $(TARGET_OBJS)
 	$(TARGET_LD) -o $@ $(TARGET_OBJS) $(TARGET_LDFLAGS)
 	@$(MAKE) --no-print-directory check-abi
@@ -379,6 +384,12 @@ $(TARGET_FLAGS_STAMP): FORCE
 	@echo '$(TARGET_FLAGS_LINE)' | cmp -s - $@ || \
 		echo '$(TARGET_FLAGS_LINE)' > $@
 FORCE:
+
+# tools/squeezelite/build.sh stages an optional helper. Embed it so the
+# normal one-file microSD developer override also works without a reflash.
+SQ_HELPER := $(wildcard build_target/sonix-squeezelite)
+build_target/system/remote/squeezelite.o: private TARGET_CFLAGS += $(if $(SQ_HELPER),-DSONIX_SQ_EMBED)
+build_target/system/remote/squeezelite.o: FORCE
 
 build_target/%.o: src/%.c $(TARGET_FLAGS_STAMP)
 	@mkdir -p $(dir $@)

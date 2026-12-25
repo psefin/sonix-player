@@ -136,6 +136,7 @@ void player_restore_list(const char *const *list, int count, int start_index, bo
 // track has no artwork (or its decode has not landed yet). Borrowed, not
 // owned -- the player frees these at the next track change, so nothing may
 // keep them across one.
+const cover_image_t *player_card_cover(const char *path, unsigned *revision);
 const lv_image_dsc_t *player_cover_image(void);
 const lv_image_dsc_t *player_backdrop_image(void);
 

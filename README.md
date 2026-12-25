@@ -8,6 +8,8 @@ LVGL.
 
 Everything it can do is in **[FEATURES.md](FEATURES.md)**.
 
+[R3 Pro II · Roon / Squeezelite 开发版使用说明](tools/roon/README.md)
+
 ## Install
 
 1. Download the firmware for your player from the

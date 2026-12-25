@@ -1,4 +1,6 @@
 #include "screensaver.h"
+#include "src/gui/wireless/roon.h"
+#include "src/system/remote/squeezelite.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -465,6 +467,8 @@ static void slide_to(int y) {
 }
 
 bool screensaver_prepare(void) {
+	// Keep the active Roon artwork on wake instead of showing the last local track.
+	if (lv_screen_active() == roon_screen && sq_transport() && !screensaver_is_visible()) return false;
 	if (!saver || !enabled) {
 		return false;
 	}

@@ -7,7 +7,7 @@
 
 // The Wireless section: the same tiled page the main menu and Music use. Wi-Fi,
 // Bluetooth, AirPlay, Wi-Fi transfer, DLNA and SonixLink each open their own
-// page.
+// page. On R3 Pro II the grid scrolls to an additional Roon tile.
 
 extern lv_obj_t *wireless_screen;
 

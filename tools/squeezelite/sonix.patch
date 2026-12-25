@@ -1,0 +1,345 @@
+diff --git a/decode.c b/decode.c
+index e7620f2..b6ae24a 100644
+--- a/decode.c
++++ b/decode.c
+@@ -84,6 +84,7 @@ static void *decode_thread(void *vargp) {
+ 			if (space > min_space && (bytes > codec->min_read_bytes || toend)) {
+ 				
+ 				decode.state = codec->decode();
++				if (decode.state == DECODE_ERROR) sonix_status(SQ_DECODE_ERROR, codec->id);
+ 
+ 				IF_PROCESS(
+ 					if (process.in_frames) {
+@@ -172,8 +173,6 @@ void decode_init(log_level level, const char *include_codecs, const char *exclud
+ 	if (!strstr(exclude_codecs, "aac")	&& (!include_codecs || (order_codecs = strstr(include_codecs, "aac"))))
+ 		sort_codecs((include_codecs ? order_codecs - include_codecs : i), register_faad());
+ #endif
+-	if (!strstr(exclude_codecs, "ogg")	&& (!include_codecs || (order_codecs = strstr(include_codecs, "ogg"))))
+-		sort_codecs((include_codecs ? order_codecs - include_codecs : i), register_vorbis());
+ #if OPUS
+ 	if (!strstr(exclude_codecs, "ops")	&& (!include_codecs || (order_codecs = strstr(include_codecs, "ops"))))
+ 		sort_codecs((include_codecs ? order_codecs - include_codecs : i), register_opus());
+@@ -276,6 +275,7 @@ void codec_open(u8_t format, u8_t sample_size, u8_t sample_rate, u8_t channels,
+ 	int i;
+ 
+ 	LOG_INFO("codec open: '%c'", format);
++	__atomic_store_n(&sonix_format, format, __ATOMIC_RELAXED);
+ 
+ 	LOCK_D;
+ 
+@@ -309,6 +309,8 @@ void codec_open(u8_t format, u8_t sample_size, u8_t sample_rate, u8_t channels,
+ 
+ 	UNLOCK_D;
+ 
++	fprintf(stderr, "sonix-sq: unsupported codec %c\n", format);
++	sonix_status(SQ_CODEC, format);
+ 	LOG_ERROR("codec not found");
+ }
+ 
+diff --git a/flac.c b/flac.c
+index f414818..4a2b4c2 100644
+--- a/flac.c
++++ b/flac.c
+@@ -385,7 +385,7 @@ static bool load_flac() {
+ struct codec *register_flac(void) {
+ 	static struct codec ret = { 
+ 		'f',          // id
+-		"ogf,flc",    // types
++		"flc",    // types
+ 		16384,        // min read
+ 		204800,       // min space
+ 		flac_open,    // open
+diff --git a/output_stdout.c b/output_stdout.c
+index 6ba4c86..74c2cb7 100644
+--- a/output_stdout.c
++++ b/output_stdout.c
+@@ -29,6 +29,8 @@ static log_level loglevel;
+ 
+ static bool running = true;
+ 
++extern struct streamstate stream;
++extern struct buffer *streambuf;
+ extern struct outputstate output;
+ extern struct buffer *outputbuf;
+ 
+@@ -43,6 +45,9 @@ extern u8_t *silencebuf_dsd;
+ // buffer to hold output data so we can block on writing outside of output lock, allocated on init
+ static u8_t *buf;
+ static unsigned buffill;
++static bool has_pcm;
++unsigned sonix_format;
++unsigned sonix_event = SQ_EVENT(SQ_DISCOVERY, 0);
+ static int bytes_per_frame;
+ 
+ static int _stdout_write_frames(frames_t out_frames, bool silence, s32_t gainL, s32_t gainR, u8_t flags,
+@@ -51,6 +56,7 @@ static int _stdout_write_frames(frames_t out_frames, bool silence, s32_t gainL,
+ 	u8_t *obuf;
+ 
+ 	if (!silence) {
++		has_pcm = true;
+ 		
+ 		if (output.fade == FADE_ACTIVE && output.fade_dir == FADE_CROSS && *cross_ptr) {
+ 			_apply_cross(outputbuf, out_frames, cross_gain_in, cross_gain_out, cross_ptr);
+@@ -100,7 +106,16 @@ static void *output_thread(void *vargp) {
+ 
+ 	UNLOCK;
+ 
++	// A server may wait for STMs before sending more bytes. Let
++	// _output_frames consume the track marker first, then build a reserve
++	// before handing the first sample to the device. Never hold a mutex
++	// while waiting for the decoder, or wait for data beyond EOF.
++	bool started = false, dry = false, refill = false, waiting = false;
++	u32_t dry_since = 0, wait_since = 0;
+ 	while (running) {
++		mutex_lock(streambuf->mutex);
++		bool live = stream.state == STREAMING_HTTP;
++		mutex_unlock(streambuf->mutex);
+ 
+ 		LOCK;
+ 
+@@ -108,14 +123,62 @@ static void *output_thread(void *vargp) {
+ 		output.updated = gettime_ms();
+ 		output.frames_played_dmp = output.frames_played;
+ 
+-		_output_frames(FRAME_BLOCK);
++		u32_t now = output.updated;
++		unsigned available = _buf_used(outputbuf) / BYTES_PER_FRAME;
++		if (output.state <= OUTPUT_BUFFER) started = false;
++		// Keep scheduled starts and gapless transitions on the server clock.
++		if (output.state == OUTPUT_START_AT) started = true;
++		bool eligible = live && output.state == OUTPUT_RUNNING && !output.track_start;
++		if (!eligible) {
++			dry = refill = waiting = false;
++		} else if (started && !available) {
++			if (!dry) dry_since = now;
++			dry = true;
++			if (now - dry_since >= 180) refill = true;
++		} else {
++			dry = false;
++		}
+ 
++		unsigned target = output.current_sample_rate * (refill ? 1750u : 1250u) / 1000;
++		bool hold = eligible && (!started || refill) && available < target;
++		if (hold && available) {
++			// A paced sender may never reach the target. Bound the extra
++			// delay from the first available frame, even after a long outage.
++			if (!waiting) wait_since = now;
++			waiting = true;
++			if (now - wait_since >= (refill ? 1200u : 750u)) hold = false;
++		}
++		if (!hold) waiting = refill = false;
++
++		has_pcm = false;
++		if (!hold) _output_frames(FRAME_BLOCK);
++		if (has_pcm) started = true;
++		u32_t rate = output.current_sample_rate;
++		unsigned event = __atomic_load_n(&sonix_event, __ATOMIC_RELAXED);
++		unsigned queued = _buf_used(outputbuf) / BYTES_PER_FRAME;
++		unsigned ms = rate ? queued * 1000u / rate : 0;
++		if (hold && event == SQ_EVENT(SQ_READY, 0)) {
++			event = SQ_EVENT(refill ? SQ_REFILL : SQ_PRIMING, ms / 100 * 100);
++		} else if (!has_pcm && event == SQ_EVENT(SQ_READY, 0)) {
++			unsigned fmt = __atomic_load_n(&sonix_format, __ATOMIC_RELAXED);
++			if (!queued) event = SQ_EVENT(SQ_DECODING, fmt);
++			else if (output.state <= OUTPUT_STOPPED) event = SQ_EVENT(SQ_WAIT_START, fmt);
++			else if (output.state == OUTPUT_BUFFER) event = SQ_EVENT(SQ_PREBUFFER, min(queued, 65535));
++			else event = SQ_EVENT(SQ_SCHEDULED, fmt);
++		}
+ 		UNLOCK;
+ 
+-		if (buffill) {
+-			fwrite(buf, bytes_per_frame, buffill, stdout);
+-			buffill = 0;
++		// Sonix owns the device clock. Distinguish generated silence from
++		// silent music and pace idle output here while the DAC is closed.
++		if ((buffill || hold) && rate) {
++			u32_t header[] = { has_pcm ? rate : event, has_pcm ? SQ_BLOCK(ms, buffill) : 0 };
++			if (fwrite(header, sizeof(header), 1, stdout) != 1 ||
++				(has_pcm && fwrite(buf, bytes_per_frame, buffill, stdout) != buffill) ||
++				fflush(stdout)) _exit(1);
++			if (hold) usleep(20000);
++			else if (!has_pcm) usleep((u32_t)((u64_t)buffill * 1000000 / rate));
+ 		}
++		buffill = 0;
+ 
+ 	}
+ 
+@@ -138,8 +201,10 @@ void output_init_stdout(log_level level, unsigned output_buf_size, char *params,
+ 
+ 	memset(&output, 0, sizeof(output));
+ 
++	// Fixed-volume servers may never send audg. Subsequent audg (including mute) wins.
++	output.gainL = output.gainR = FIXED_ONE;
+ 	output.format = S32_LE;
+-	output.start_frames = FRAME_BLOCK * 2;
++	output.start_frames = FRAME_BLOCK / 2;
+ 	output.write_cb = &_stdout_write_frames;
+ 	output.rate_delay = rate_delay;
+ 
+diff --git a/pcm.c b/pcm.c
+index e4aa061..52222ad 100644
+--- a/pcm.c
++++ b/pcm.c
+@@ -211,6 +211,13 @@ static decode_state pcm_decode(void) {
+ 	}
+ 
+ 	if (decode.new_stream) {
++		if (sample_rate < 8000 || sample_rate > 192000 || channels < 1 || channels > 2 ||
++			sample_size < 1 || sample_size > 4) {
++			sonix_status(SQ_INVALID_PCM, 0);
++			UNLOCK_O_direct;
++			UNLOCK_S;
++			return DECODE_ERROR;
++		}
+ 		LOG_INFO("setting track_start");
+ 		LOCK_O_not_direct;
+ 		output.track_start = outputbuf->writep;
+@@ -439,13 +446,15 @@ static decode_state pcm_decode(void) {
+ 
+ static void pcm_open(u8_t size, u8_t rate, u8_t chan, u8_t endianness) {
+ 	sample_size = size - '0' + 1;
+-	sample_rate = sample_rates[rate - '0'];
++	sample_rate = (rate >= '0' && (unsigned)(rate - '0') < sizeof(sample_rates) / sizeof(sample_rates[0]))
++		? sample_rates[rate - '0'] : 0;
+ 	channels    = chan - '0';
+ 	bigendian   = (endianness == '0');
+ 	limit       = false;
+ 
+ 	LOG_INFO("pcm size: %u rate: %u chan: %u bigendian: %u", sample_size, sample_rate, channels, bigendian);
+-	buf_adjust(streambuf, sample_size * channels);
++	if (sample_size >= 1 && sample_size <= 4 && channels >= 1 && channels <= 2)
++		buf_adjust(streambuf, sample_size * channels);
+ }
+ 
+ static void pcm_close(void) {
+diff --git a/slimproto.c b/slimproto.c
+index 3448302..d4a3005 100644
+--- a/slimproto.c
++++ b/slimproto.c
+@@ -353,6 +353,11 @@ static void process_strm(u8_t *pkt, int len) {
+ 					  strm->autostart, strm->transition_period, strm->transition_type - '0', strm->format);
+ 			
+ 			autostart = strm->autostart - '0';
++			__atomic_store_n(&sonix_format, strm->format, __ATOMIC_RELAXED);
++			sonix_status(SQ_CONNECTING, ntohs(port));
++			fprintf(stderr, "sonix-sq: stream %s:%u codec=%c auto=%d size/rate/ch/end=%c%c%c%c\n",
++					inet_ntoa((struct in_addr){.s_addr = ip}), ntohs(port), strm->format, autostart,
++					strm->pcm_sample_size, strm->pcm_sample_rate, strm->pcm_channels, strm->pcm_endianness);
+ 
+ 			sendSTAT("STMf", 0);
+ 			if (header_len > MAX_HEADER -1) {
+@@ -380,7 +385,9 @@ static void process_strm(u8_t *pkt, int len) {
+ 			sendSTAT("STMc", 0);
+ 			sentSTMu = sentSTMo = sentSTMl = false;
+ 			LOCK_O;
+-			output.threshold = strm->output_threshold;
++			// Roon may wait for STMs before feeding the rest of the stream.
++			// Bound startup to 200 ms. Explicit server-controlled start is unchanged.
++			output.threshold = min(strm->output_threshold, 2);
+ 			output.next_replay_gain = unpackN(&strm->replay_gain);
+ 			output.fade_mode = strm->transition_type - '0';
+ 			output.fade_secs = strm->transition_period;
+@@ -755,7 +762,10 @@ static void slimproto_run() {
+ 			if (_sendSTMs) sendSTAT("STMs", 0);
+ 			if (_sendSTMd) sendSTAT("STMd", 0);
+ 			if (_sendSTMt) sendSTAT("STMt", 0);
+-			if (_sendSTMl) sendSTAT("STMl", 0);
++			if (_sendSTMl) {
++				fprintf(stderr, "sonix-sq: buffered, awaiting strm u\n");
++				sendSTAT("STMl", 0);
++			}
+ 			if (_sendSTMu) sendSTAT("STMu", 0);
+ 			if (_sendSTMo) sendSTAT("STMo", 0);
+ 			if (_sendSTMn) sendSTAT("STMn", 0);
+@@ -962,8 +972,10 @@ void slimproto(log_level level, char *server, u8_t mac[6], const char *name, con
+ 			}
+ 
+ 			sendHELO(reconnect, fixed_cap, var_cap, mac);
++			sonix_status(SQ_CONNECTED, 0);
+ 
+ 			slimproto_run();
++			sonix_status(SQ_DISCONNECTED, 0);
+ 
+ 			if (!reconnect) {
+ 				reconnect = true;
+diff --git a/squeezelite.h b/squeezelite.h
+index a956bed..8d9d212 100644
+--- a/squeezelite.h
++++ b/squeezelite.h
+@@ -281,6 +281,18 @@
+ #endif
+ 
+ #include <stdio.h>
++#include "sq_protocol.h"
++extern unsigned sonix_event, sonix_format;
++static inline void sonix_status(enum sq_stage stage, unsigned value) {
++	// A network progress report must not erase a decoder or HTTP error.
++	unsigned old = __atomic_load_n(&sonix_event, __ATOMIC_RELAXED);
++	do {
++		unsigned prior = (old >> 16) & 0x7fff;
++		if ((prior == SQ_CODEC || prior == SQ_DECODE_ERROR || prior == SQ_HTTP_ERROR || prior == SQ_INVALID_PCM) &&
++			stage != SQ_CONNECTING && stage != SQ_CONNECTED && stage != SQ_DISCONNECTED) return;
++	} while (!__atomic_compare_exchange_n(&sonix_event, &old, SQ_EVENT(stage, value), 0,
++										 __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++}
+ #include <stdlib.h>
+ #include <stdarg.h>
+ #include <string.h>
+diff --git a/stream.c b/stream.c
+index b310749..a054b97 100644
+--- a/stream.c
++++ b/stream.c
+@@ -246,7 +246,8 @@ static int connect_socket(bool use_ssl) {
+ 	set_nosigpipe(sock);
+ 	set_recvbufsize(sock);
+ 
+-	if (connect_timeout(sock, (struct sockaddr *) &addr, sizeof(addr), 10) < 0) {
++	if (connect_timeout(sock, (struct sockaddr *) &addr, sizeof(addr), 10) != 0) {
++		sonix_status(SQ_TCP_ERROR, ntohs(addr.sin_port));
+ 		LOG_INFO("unable to connect to server");
+ 		closesocket(sock);
+ 		return -1;
+@@ -596,6 +597,7 @@ static void *stream_thread(void *vargp) {
+ 							UNLOCK;
+ 							continue;
+ 						}
++						sonix_status(SQ_HTTP_ERROR, 0);
+ 						LOG_INFO("error reading headers: %s", n ? strerror(last_error()) : "closed");
+ #if USE_SSL
+ 						if (!ssl && !stream.header_len) {
+@@ -634,6 +636,10 @@ static void *stream_thread(void *vargp) {
+ 						if (endtok == 4) {
+ 							*(stream.header + stream.header_len) = '\0';
+ 							LOG_INFO("headers: len: %d\n%s", stream.header_len, stream.header);
++							int code = 0;
++							sscanf(stream.header, "HTTP/%*s %d", &code);
++							if (code >= 400) sonix_status(SQ_HTTP_ERROR, code);
++							else sonix_status(SQ_BUFFERING, ntohs(addr.sin_port));
+ 							stream.state = stream.cont_wait ? STREAMING_WAIT : STREAMING_BUFFERING;
+ 							wake_controller();
+ 						}
+@@ -707,6 +713,8 @@ static void *stream_thread(void *vargp) {
+ 					
+ 					n = _recv(fd, streambuf->writep, space, 0);
+ 					if (n == 0) {
++						if (!stream.bytes && __atomic_load_n(&sonix_event, __ATOMIC_RELAXED) == SQ_EVENT(SQ_BUFFERING, ntohs(addr.sin_port)))
++							sonix_status(SQ_EMPTY, 0);
+ 						LOG_INFO("end of stream (%u bytes)", stream.bytes);
+ 						_disconnect(DISCONNECT, DISCONNECT_OK);
+ 					}
+@@ -732,6 +740,7 @@ static void *stream_thread(void *vargp) {
+ 
+ 					if (stream.state == STREAMING_BUFFERING && stream.bytes > stream.threshold) {
+ 						stream.state = STREAMING_HTTP;
++						sonix_status(SQ_READY, 0);
+ 						wake_controller();
+ 					}
+ 				
+@@ -916,6 +925,7 @@ void stream_sock(u32_t ip, u16_t port, bool use_ssl, bool use_ogg, const char* h
+ 	LOCK;
+ 
+ 	fd = sock;
++	sonix_status(SQ_HEADERS, port);
+ 	stream.state = SEND_HEADERS;
+ 	stream.cont_wait = cont_wait;
+ 	stream.meta_interval = 0;

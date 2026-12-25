@@ -1,3 +1,4 @@
+#include "squeezelite.h"
 #include "airplay.h"
 
 #include "src/system/core/respath.h"
@@ -917,6 +918,7 @@ static void *ctl_worker(void *unused) {
 }
 
 void airplay_set_enabled(bool on) {
+	if (on && sq_enabled()) sq_enable(false, NULL);
 	// Registered here rather than at startup: this is the first moment there is
 	// anything to hand back, and it costs nothing to set again.
 	audio_set_external_release_cb(airplay_release_output);

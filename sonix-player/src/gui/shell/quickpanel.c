@@ -31,6 +31,8 @@
 #include "src/gui/shell/topbar.h"
 #include "src/gui/wireless/wifisettings.h"
 #include "src/system/remote/airplay.h"
+#include "src/system/remote/squeezelite.h"
+#include "src/gui/wireless/roon.h"
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/audio/audio.h"
 #include "src/system/bluetooth/bluetooth.h"
@@ -220,6 +222,7 @@ static uint32_t expand_begin_ms;
 static bool press_dragged;
 
 // The now-playing card's widgets.
+static lv_obj_t *np_art;
 static lv_obj_t *np_title;
 static lv_obj_t *np_artist;
 static lv_obj_t *np_transport; // the row of buttons under them
@@ -246,9 +249,45 @@ bool quickpanel_is_open(void) { return panel_open; }
 // now-playing state
 // ---------------------------------------------------------------------------
 
+// Own this crop: both players can release their source while the panel is
+// parked off screen. The revision avoids resampling on every progress poll.
+static cover_image_t card_art;
+static unsigned card_revision;
+static bool card_roon;
+
+static void card_background(const cover_image_t *src, unsigned revision, bool remote) {
+	int w = lv_obj_get_style_width(np_card, 0);
+	int h = lv_obj_get_style_height(np_card, 0);
+	if (src && card_art.pixels && card_roon == remote && card_revision == revision &&
+		card_art.dsc.header.w == w && card_art.dsc.header.h == h) return;
+	if (!src && !card_art.pixels) return;
+	lv_image_set_src(np_art, NULL);
+	lv_obj_set_hidden(np_art, true);
+	cover_free(&card_art);
+	card_revision = revision;
+	card_roon = remote;
+	bool art = src && cover_crop_copy(src, w, h, &card_art);
+	if (art) {
+		lv_image_set_src(np_art, &card_art.dsc);
+		lv_obj_set_hidden(np_art, false);
+	}
+	lv_obj_t *labels[] = {np_title, np_artist};
+	for (int i = 0; i < 2; i++) {
+		if (art) lv_obj_set_style_text_color(labels[i], i ? lv_color_hex(0xeaeaea) : lv_color_white(), 0);
+		else lv_obj_remove_local_style_prop(labels[i], LV_STYLE_TEXT_COLOR, 0);
+	}
+	lv_obj_t *icons[] = {np_prev_icon, np_next_icon, np_play_icon};
+	for (int i = 0; i < 3; i++) {
+		if (art) lv_obj_set_style_image_recolor(icons[i], i == 2 ? lv_color_hex(0x181818) : lv_color_white(), 0);
+		else lv_obj_remove_local_style_prop(icons[i], LV_STYLE_IMAGE_RECOLOR, 0);
+	}
+	if (art) lv_obj_set_style_bg_color(np_play_btn, lv_color_white(), 0);
+	else lv_obj_remove_local_style_prop(np_play_btn, LV_STYLE_BG_COLOR, 0);
+}
+
 static void refresh_repeat_icon(void) {
 	lv_color_t active = theme()->accent;
-	lv_color_t inactive = lv_color_make(128, 128, 128);
+	lv_color_t inactive = card_art.pixels ? lv_color_hex(0xdddddd) : lv_color_make(128, 128, 128);
 	const lv_image_dsc_t *glyph;
 	lv_color_t color;
 
@@ -280,8 +319,31 @@ static void refresh_repeat_icon(void) {
 }
 
 static void refresh_now_playing_card(void) {
+	unsigned revision;
+	if (sq_transport()) {
+		const cover_image_t *src = roon_card_cover(&revision);
+		card_background(src, revision, true);
+		sq_track_t t;
+		sq_track(&t);
+		scrolltext_set(np_title, t.title[0] ? t.title : "Sonix R3 Pro II");
+		scrolltext_set(np_artist, t.artist[0] ? t.artist : "Roon");
+		lv_image_set_src(np_play_icon, t.playing ? &icon_pause_large : &icon_play_large);
+		lv_image_set_src(np_prev_icon, &icon_skip_back_large);
+		lv_image_set_src(np_next_icon, &icon_skip_forward_large);
+		lv_obj_set_hidden(np_star_btn, true);
+		lv_obj_set_hidden(np_repeat_btn, true);
+		lv_obj_set_hidden(np_prev_btn, false);
+		lv_obj_set_hidden(np_next_btn, false);
+		lv_obj_set_state(np_play_btn, LV_STATE_DISABLED, !t.online);
+		lv_obj_set_state(np_prev_btn, LV_STATE_DISABLED, !t.online);
+		lv_obj_set_state(np_next_btn, LV_STATE_DISABLED, !t.online);
+		return;
+	}
+
 	device_state_t state;
 	device_state_get(&state);
+	const cover_image_t *src = player_card_cover(state.live ? state.live_cover : state.current_file, &revision);
+	card_background(src, revision, false);
 
 	if (state.live) {
 		// A radio: the station on the first line, what it reports on air on the
@@ -427,7 +489,7 @@ static void refresh_now_playing_card(void) {
 		fav = state.current_file[0] && library_fav_contains(state.current_file);
 	}
 	lv_image_set_src(np_star_icon, fav ? &icon_star_filled : &icon_star);
-	lv_obj_set_style_image_recolor(np_star_icon, fav ? lv_color_make(246, 211, 45) : lv_color_make(150, 150, 150), 0);
+	lv_obj_set_style_image_recolor(np_star_icon, fav ? lv_color_make(246, 211, 45) : card_art.pixels ? lv_color_hex(0xdddddd) : lv_color_make(150, 150, 150), 0);
 	lv_obj_set_style_image_recolor_opa(np_star_icon, LV_OPA_COVER, 0);
 
 	refresh_repeat_icon();
@@ -1942,6 +2004,13 @@ static void np_card_clicked_cb(lv_event_t *e) {
 		}
 	}
 
+	if (sq_transport()) {
+		quickpanel_close();
+		if (player_sheet_is_open()) player_sheet_close(false);
+		if (lv_screen_active() != roon_screen) switch_screen(roon_screen);
+		return;
+	}
+
 	device_state_t state;
 	device_state_get(&state);
 	if (!state.live && !state.current_file[0]) {
@@ -2235,6 +2304,14 @@ void quickpanel_init(gui_config_t *cfg) {
 
 	// --- Second card: what is playing, and its transport. ---
 	np_card = make_card(panel, card_w, card_h, top_inset + card_h + CARD_GAP);
+	lv_obj_set_style_clip_corner(np_card, true, 0);
+	np_art = lv_image_create(np_card);
+	lv_obj_set_ignore_layout(np_art, true);
+	lv_obj_set_clickable(np_art, false);
+	lv_obj_set_hidden(np_art, true);
+	lv_obj_set_style_image_recolor(np_art, lv_color_black(), 0);
+	lv_obj_set_style_image_recolor_opa(np_art, LV_OPA_60, 0);
+	lv_obj_center(np_art);
 	lv_obj_set_flex_flow(np_card, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_flex_align(np_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_pad_gap(np_card, 6, 0);
@@ -2293,8 +2370,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_style_image_recolor_opa(prev_icon, LV_OPA_COVER, 0);
 	lv_obj_center(prev_icon);
 
-	// The play disc keeps the neutral circle colour the other round controls use;
-	// the white disc belongs over artwork, not on a card that follows the theme.
+	// card_background switches the themed disc to white over album art.
 	lv_obj_t *play_btn = make_flat_button(transport, 84, play_cb);
 	lv_obj_set_style_radius(play_btn, LV_RADIUS_CIRCLE, 0);
 	lv_obj_add_style(play_btn, &theme_style_switch, 0);

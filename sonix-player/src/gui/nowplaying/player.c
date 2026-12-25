@@ -34,6 +34,8 @@
 #include "src/system/audio/readahead.h"
 #include "src/system/playback/audiobook.h"
 #include "src/system/playback/device_state.h"
+#include "src/gui/wireless/roon.h"
+#include "src/system/remote/squeezelite.h"
 #include "src/system/remote/airplay.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/bluetooth/btreceiver.h"
@@ -1047,6 +1049,14 @@ bool player_cover_copy(int size, cover_image_t *out, uint64_t *id) {
 // several times a minute (every new on-air title), and re-decoding the same
 // station icon each time would be pointless work on the UI thread.
 static char cover_shown_path[512];
+static unsigned cover_revision;
+
+const cover_image_t *player_card_cover(const char *path, unsigned *revision) {
+	*revision = cover_revision;
+	if (!path[0] || strcmp(path, cover_shown_path) || cover_request_outstanding ||
+		cover_id_state == COVER_ID_NEW_TRACK || !current_cover.pixels) return NULL;
+	return &current_cover;
+}
 
 static void reload_cover(const char *filepath);
 
@@ -3404,6 +3414,7 @@ static void apply_cover_result(void) {
 		}
 
 		current_cover = new_cover;
+		cover_revision++;
 		current_cover.dsc.data = current_cover.pixels; // struct moved, buffer didn't
 
 		lv_image_set_src(cover_img, &current_cover.dsc);
@@ -4302,7 +4313,14 @@ static bool live_step(int step) {
 	return true;
 }
 
+static bool roon_transport(const char *command) {
+	if (!sq_transport()) return false;
+	if (!sq_command(command)) gui_notify_popup(sq_api_status());
+	return true;
+}
+
 void player_screen_prev(void) {
+	if (roon_transport("previous")) return;
 	if (live_step(-1)) {
 		return;
 	}
@@ -4335,6 +4353,7 @@ void player_screen_prev(void) {
 }
 
 void player_screen_next(void) {
+	if (roon_transport("next")) return;
 	if (live_step(1)) {
 		return;
 	}
@@ -4371,10 +4390,12 @@ static void next_btn_event_cb(lv_event_t *e) {
 // to work.
 
 void player_key_play_pause(void) {
+	if (roon_transport("playpause")) return;
 	apply_playback_status(device_state_toggle_play_pause());
 }
 
 void player_key_next(void) {
+	if (roon_transport("next")) return;
 	if (live_step(1)) {
 		return;
 	}
@@ -4407,6 +4428,7 @@ void player_key_next(void) {
 }
 
 void player_key_prev(void) {
+	if (roon_transport("previous")) return;
 	if (live_step(-1)) {
 		return;
 	}
@@ -4831,6 +4853,11 @@ void player_set_statusbar_always(bool on) {
 }
 
 void player_sheet_open(bool animate) {
+	if (sq_transport()) {
+		player_sheet_close(false);
+		if (lv_screen_active() != roon_screen) switch_screen(roon_screen);
+		return;
+	}
 	// Nothing to show while another mode owns the sound: the sheet is about a
 	// track this player is playing, and in Bluetooth receiver mode the track is
 	// on somebody else's machine. Refusing to open is the honest answer -- an

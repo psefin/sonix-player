@@ -43,3 +43,22 @@ sonix-packer/r1_original.upt
 sonix-packer/sonix_launch
 
 sonix-player/tmp/
+
+sonix-player/sonix-squeezelite
+tools/roon/node_modules/
+tools/roon/config.json
+sonix-roon.txt
+/Sonix-R3ProII-Roon-dev.zip
+/Sonix-R3ProII-Roon-dev-v2.zip
+/Sonix-R3ProII-Roon-dev-v3.zip
+
+tools/squeezelite/__pycache__/
+/Sonix-R3ProII-Roon-dev-v4.zip
+
+/Sonix-R3ProII-Roon-dev-v5.zip
+.sonix-roon.auth
+
+/Sonix-R3ProII-Roon-dev-v6.zip
+.sonix-roon.auth.output
+/Sonix-R3ProII-Roon-dev-v7.zip
+/Sonix-R3ProII-Roon-dev-v8.zip

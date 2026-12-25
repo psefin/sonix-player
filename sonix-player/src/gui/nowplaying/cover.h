@@ -173,6 +173,7 @@ bool cover_load_shared(const char *filepath, int player_w, int player_h, int siz
 // A copy of `src` scaled to fill a square of `size`, with its colour kept. For
 // a picture already on screen that another page wants smaller, on the spot:
 // a scale, no decode.
+bool cover_crop_copy(const cover_image_t *src, int w, int h, cover_image_t *out);
 bool cover_scaled_copy(const cover_image_t *src, int size, cover_image_t *out);
 
 // The id cover_source_id() keeps for `filepath`, when it keeps one: from the
