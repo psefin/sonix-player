@@ -1,4 +1,5 @@
 #include "music.h"
+#include "webdavpage.h"
 
 #include "lvgl/lvgl.h"
 
@@ -46,6 +47,7 @@ static void open_playlists(void) { playlistpage_open(); }
 
 static lv_obj_t *tile_grid;
 static gui_config_t *grid_cfg;
+static void open_webdav(void) { webdav_open(grid_cfg, false); }
 
 // ---------------------------------------------------------------------------
 // Which tiles, in which order
@@ -73,6 +75,7 @@ static const struct {
 	[MUSIC_TILE_MOST_PLAYED] = {"most_played",
 								{"music_most_played", &icon_menu_most_played, NULL, open_most_played}},
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
+	[MUSIC_TILE_WEBDAV] = {"webdav", {"dav_name", &icon_menu_wifi_transfer, NULL, open_webdav}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
 };
 
@@ -316,7 +319,7 @@ static void show_tiles_or_panel(void) {
 		gridpage_show_no_card(tile_grid, empty_panel, show_tiles_or_panel);
 		return;
 	}
-	bool empty = !library_scan_running() && library_track_count() == 0;
+	bool empty = !library_scan_running() && library_track_count() == 0 && !*config_get("webdav", "user", "");
 	gridpage_show_empty(tile_grid, empty_panel, empty);
 	// More tiles than the screen holds: the scrollbar shows for a moment, and
 	// the chevron, while there is more below where the page stands.

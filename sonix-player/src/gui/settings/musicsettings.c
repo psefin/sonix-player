@@ -1,4 +1,5 @@
 #include "musicsettings.h"
+#include "src/gui/library/webdavpage.h"
 #include "musictiles.h"
 
 #include <stdint.h>
@@ -1489,10 +1490,14 @@ static void allow_delete_cb(lv_event_t *e) {
 	medialist_set_allow_delete(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
+static void webdav_cb(lv_event_t *e) { webdav_open(lv_event_get_user_data(e), true); }
+
 static void build_library_page(gui_config_t *cfg) {
 	library_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(library_screen, cfg, "musicsettings_library");
 	settingsrow_title_corner_slots(settingsrow_page_title(library_screen), cfg, 0);
+
+	settingsrow_add(container, "dav_name", NULL, webdav_cb, cfg);
 
 	// Which tiles the Music page shows, and in what order.
 	musictiles_init(cfg);

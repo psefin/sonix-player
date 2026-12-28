@@ -22,7 +22,8 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 
 > Scan the library from Settings > Music. You choose which folders of the card are scanned.
 
-- **Main page** - All tracks, Albums, Artists, Album artists, Genres, Years, Favourites, Most played, Playlists and Browse. You can rearrange the tiles and hide the ones you don't use.
+- **Main page** - All tracks, Albums, Artists, Album artists, Genres, Years, Favourites, Most played, Playlists, Browse and WebDAV. You can rearrange the tiles and hide the ones you don't use.
+- **WebDAV** - open Music settings > Library > WebDAV, enter an HTTPS server, username, read-only app password and music folder, then test the connection and scan. The app password is saved in the player’s internal settings. Music > WebDAV shows a scrolling two-column album wall and track filenames. Each folder with music is one album. Folder images such as `cover.jpg` are loaded on demand. The last complete index stays on the card if a rescan is interrupted. Browsing only, without remote playback or embedded artwork.
 - **Browse** - go through the folders of the card as they are.
 - **Search** across tracks, albums and artists.
 - **Sorting** - by name (A-Z or Z-A), by date added (newest or oldest first) or by year.

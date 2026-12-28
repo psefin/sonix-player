@@ -109,6 +109,9 @@ typedef struct {
 	// never NULL, so the caller always frees the same way.
 	bool allow_empty_body;
 
+	// A redirect may point to a different host. Only follow HTTPS redirects
+	// and discard extra headers when leaving the original authority.
+	bool private_headers;
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.

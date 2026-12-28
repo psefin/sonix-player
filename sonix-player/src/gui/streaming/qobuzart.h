@@ -51,6 +51,10 @@ void qobuzart_set_root(const char *sd_root);
 // immediately. Any earlier request on this slot is abandoned.
 void qobuzart_request(const void *owner, int slot, const char *url, int size);
 
+// Alternative loader for authenticated artwork. Runs on the same worker.
+typedef bool (*art_loader_t)(const char *key, int size, cover_image_t *image);
+void qobuzart_request_with(const void *owner, int slot, const char *key, int size, art_loader_t load);
+
 // Forgets the slot: anything in flight is abandoned and anything ready is
 // freed. Does nothing when the slots are owned by someone else.
 void qobuzart_release(const void *owner, int slot);

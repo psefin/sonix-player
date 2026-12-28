@@ -702,7 +702,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// success is read from the status code, and that code is 204.
 	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
 	if (!ok_status && !(want_error_body && status >= 400 && status < 500)) {
-		fprintf(stderr, "http: %s%s -> status %d\n", u->host, u->path, status);
+		fprintf(stderr, "http: %s%s -> status %d\n", u->host, req->private_headers ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
 		if (!last_error[0]) {
@@ -734,7 +734,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 				// Less than promised: the response is broken, not short.
 				// Delivering it anyway means half a JPEG or, worse, an audio
 				// segment with a hole in it, accepted as good and cached.
-				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, u->path);
+				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->private_headers ? "" : u->path);
 				conn_close(&conn);
 				free(body.data);
 				return false;
@@ -757,7 +757,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 			body.used = 0;
 		} else {
-			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, u->path, status);
+			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, req->private_headers ? "" : u->path, status);
 			return false;
 		}
 	}
@@ -828,6 +828,15 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 			return false;
 		}
 
+		if (hop_req.private_headers && (strpbrk(location, "\r\n") || !strncmp(location, "//", 2)))
+			return false;
+		if (hop_req.private_headers && location[0] != '/') {
+			url_t next;
+			if (!url_parse(location, &next) || !next.secure)
+				return false;
+			if (strcasecmp(u.host, next.host) || u.port != next.port)
+				hop_req.extra_headers = NULL;
+		}
 		// Always on 303, and on 301/302 for anything that is not GET or HEAD:
 		// the target is fetched with a GET and no body. That is what browsers
 		// have done for twenty years and what servers assume -- re-sending a
