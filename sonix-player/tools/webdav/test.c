@@ -1,8 +1,11 @@
 // Offline integration test. The HTTP boundary is the only network fixture.
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
+#include "src/system/library/albumart.h"
+#include "src/system/library/metadata.h"
 #include "src/system/net/http.h"
 #include "src/system/playback/playlist.h"
+#include "src/system/streaming/davmedia.h"
 #include "src/system/streaming/webdav_client.h"
 #include <assert.h>
 #include <stdio.h>
@@ -13,7 +16,7 @@
 static char *root;
 static bool mounted = true;
 static int fault;
-static int art_requests;
+static int art_requests, requests, streams, resumed, played;
 bool storage_sd_ready(void) { return mounted; }
 bool storage_sd_writable(void) { return mounted; }
 const char *storage_sd_root(void) { return root; }
@@ -22,9 +25,43 @@ bool playlist_is_playable_file(const char *name) { return strstr(name, ".flac") 
 
 static void resource(FILE *f, const char *path, bool dir) {
 	fprintf(f,
-			"<d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype>%s</d:resourcetype></d:prop>"
+			"<d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype>%s</d:resourcetype><d:getetag>%s</d:getetag></d:prop>"
 			"<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-			path, dir ? "<d:collection/>" : "");
+			path, dir ? "<d:collection/>" : "", fault ? "v2" : "v1");
+}
+
+bool http_file_open(http_stream_t *st, const char *url, int timeout, const char *auth, long offset) {
+	assert(strstr(auth, "Basic dTpw"));
+	memset(st, 0, sizeof(*st));
+	st->content_length = 65536 - offset;
+	streams++;
+	if (offset)
+		resumed++;
+	return true;
+}
+int http_stream_read(http_stream_t *st, void *buf, int n) {
+	if (streams == 1 && st->lead_pos)
+		return -1;
+	memset(buf, 1, n);
+	st->lead_pos += n;
+	return n;
+}
+void http_stream_close(http_stream_t *st) {}
+void http_stream_wake(http_stream_t *st) {}
+bool has_extension(const char *name, const char *ext) { return strstr(name, ext) != NULL; }
+void metadata_read(const char *path, song_metadata_t *m) { *m = (song_metadata_t){.year = 2026, .title = "Test track", .album = "Test album", .artist = "Example"}; }
+bool albumart_load_for_file(const char *p, albumart_t *a) { return false; }
+bool albumart_load_candidate(const char *p, int i, albumart_t *a) { return false; }
+bool albumart_faulted(const albumart_t *a) { return false; }
+void albumart_free(albumart_t *a) {}
+static void ready(const char *path, bool ok) {
+	assert(ok);
+	played++;
+}
+static void wait_media(void) {
+	for (int i = 0; i < 5000 && dav_media_busy(); i++)
+		usleep(1000);
+	assert(!dav_media_busy());
 }
 
 bool http_request(const char *url, const http_req_t *req, char **out, size_t *len, size_t limit, int timeout, int *status) {
@@ -37,6 +74,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 		*len = 5;
 		return true;
 	}
+	requests++;
 	assert(!strcmp(req->method, "PROPFIND") && strstr(req->extra_headers, "Depth: 1"));
 	assert(strstr(url, "https://fixture.test/Music%20%26%20DSD/") == url);
 	const char *path = url + strlen("https://fixture.test");
@@ -88,6 +126,11 @@ int main(int argc, char **argv) {
 	assert(dav_client_init(&c, &a));
 	assert(!dav_parse(&c, "/", "<multistatus><response><href>/</href><collection/></response><response><href>https://else.test/item</href></response></multistatus>", NULL, NULL));
 	dav_configure(&a);
+	dav_dirs_t dirs;
+	assert(dav_browse(&a, a.folder, 16));
+	for (int i = 0; i < 60000 && dav_state().running; i++)
+		usleep(1000);
+	assert(dav_browse_result(&dirs) && dirs.count == 10000 && strstr(dirs.names[0], "00016"));
 	run(true);
 	assert(!strcmp(dav_state().message, "connected"));
 	run(false);
@@ -110,6 +153,32 @@ int main(int argc, char **argv) {
 		free(data);
 	}
 	assert(art_requests == 1);
+	requests = 0;
+	run(false);
+	assert(requests == 1 && dav_count() == 10000 && dav_state().albums == 10000);
+	dav_media_init(ready, 512);
+	dav_queue_t q;
+	assert(dav_queue(9999, &q) && q.count == 12);
+	assert(!dav_playable(q.paths[0]));
+	assert(dav_fetch(q.paths[0], true));
+	wait_media();
+	assert(played == 1 && resumed == 1 && dav_playable(q.paths[0]));
+	assert(dav_star(9999, true));
+	dav_view_t view;
+	assert(dav_view("Example", 1, 1, &view) && view.count == 1 && view.ids[0] == 9999);
+	free(view.ids);
+	assert(dav_pin(9999));
+	wait_media();
+	assert(dav_clear_cache());
+	assert(dav_details(9999, &items[0]) && items[0].pinned && items[0].starred && items[0].year == 2026);
+	assert(dav_titles(9999, 0, 12, names) == 12 && strstr(names[0], "Test track"));
+	for (int i = 0; i < q.count; i++)
+		assert(dav_playable(q.paths[i]));
+	assert(dav_unpin(9999) && dav_clear_cache());
+	assert(!dav_playable(q.paths[0]));
+	dav_queue_free(&q);
+	puts("PASS ETag reuse, queue, resume, metadata, search, favourite, offline pin and eviction");
+
 	for (fault = 1; fault <= 4; fault++) {
 		run(false);
 		assert(strcmp(dav_state().message, "done") && dav_count() == 10000);

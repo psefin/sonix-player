@@ -1,4 +1,5 @@
 #include "system.h"
+#include "src/system/streaming/davmedia.h"
 #include "src/system/streaming/webdav.h"
 
 #include <dirent.h>
@@ -826,6 +827,7 @@ static void card_databases_detach(void) {
 
 	logging_suspend_for_usb(); // closes the on-card log file
 	btlog_card_release();
+	dav_media_release();
 	dav_card_release();
 	library_close();
 	audiobookdb_close();

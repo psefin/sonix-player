@@ -876,8 +876,7 @@ static conn_t stream_conn(http_stream_t *st) {
 	return c;
 }
 
-static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out,
-							 char *location, size_t location_size) {
+static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out, char *location, size_t location_size, const char *auth, long offset) {
 	url_t u;
 	if (!url_parse(url, &u)) {
 		return false;
@@ -899,15 +898,18 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	char host_header[300];
 	host_header_value(&u, host_header, sizeof(host_header));
 
-	char request[2600];
+	char range[80] = "";
+	if (offset > 0)
+		snprintf(range, sizeof(range), "Range: bytes=%ld-\r\n", offset);
+	char request[4096];
 	int n = snprintf(request, sizeof(request),
 					 "GET %s HTTP/1.0\r\n" // 1.0: no chunking, no keep-alive to argue about
 					 "Host: %s\r\n"
 					 "User-Agent: " HTTP_USER_AGENT "\r\n"
-					 "Icy-MetaData: 1\r\n"
+					 "%s%s"
 					 "Accept: */*\r\n"
 					 "\r\n",
-					 u.path, host_header);
+					 u.path, host_header, auth ? auth : "Icy-MetaData: 1\r\n", range);
 	// As above: snprintf returns what it would have written, not what it did.
 	if (n <= 0 || (size_t)n >= sizeof(request) || !conn_write_all(&conn, request, (size_t)n)) {
 		conn_close(&conn);
@@ -924,7 +926,9 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 		conn_close(&conn);
 		return false;
 	}
-	if (status != 200) {
+	char info[128];
+	long start = 0, end = 0, total = 0;
+	if ((auth && header_value(headers, "Transfer-Encoding", info, sizeof(info)) && strcasestr(info, "chunked")) || (offset ? (status != 206 || !header_value(headers, "Content-Range", info, sizeof(info)) || sscanf(info, "bytes %ld-%ld/%ld", &start, &end, &total) != 3 || start != offset || end < start || end != total - 1) : status != 200)) {
 		conn_close(&conn);
 		return false;
 	}
@@ -958,8 +962,9 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	return true;
 }
 
-bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
-	if (!st || !url) {
+bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) { return http_file_open(st, url, timeout_secs, NULL, 0); }
+bool http_file_open(http_stream_t *st, const char *url, int timeout_secs, const char *auth, long offset) {
+	if (!st || !url || (auth && strncmp(url, "https://", 8))) {
 		return false;
 	}
 	memset(st, 0, sizeof(*st));
@@ -972,13 +977,24 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		int status = 0;
 		char location[2048] = "";
-		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location))) {
+		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location), auth, offset)) {
 			return true;
 		}
 		if (status < 300 || status >= 400 || !location[0]) {
 			return false;
 		}
 
+		if (auth) {
+			url_t from, to;
+			if (strpbrk(location, "\r\n") || !strncmp(location, "//", 2))
+				return false;
+			if (location[0] != '/') {
+				if (!url_parse(current, &from) || !url_parse(location, &to) || !to.secure)
+					return false;
+				if (strcasecmp(from.host, to.host) || from.port != to.port)
+					auth = "";
+			}
+		}
 		if (location[0] == '/') {
 			url_t u;
 			if (!url_parse(current, &u)) {

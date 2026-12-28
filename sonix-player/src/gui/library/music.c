@@ -25,11 +25,17 @@
 #include "src/system/library/library.h"
 
 lv_obj_t *music_screen;
+static gui_config_t *grid_cfg;
 
 // The index tiles load their list from the database and then switch screen,
 // so each gets a tiny opener instead of a target screen pointer.
 static void open_all_tracks(void) { medialist_open(tr("music_all_tracks"), LIBRARY_LIST_TRACKS, LIBRARY_FILTER_NONE, NULL); }
-static void open_albums(void) { medialist_open(tr("albums"), LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL); }
+static void open_albums(void) {
+	if (*config_get("webdav", "user", ""))
+		webdav_albums(grid_cfg);
+	else
+		medialist_open(tr("albums"), LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL);
+}
 static void open_artists(void) { medialist_open(tr("artists"), LIBRARY_LIST_ARTISTS, LIBRARY_FILTER_NONE, NULL); }
 static void open_album_artists(void) {
 	medialist_open(tr("music_album_artists"), LIBRARY_LIST_ALBUM_ARTISTS, LIBRARY_FILTER_NONE, NULL);
@@ -46,7 +52,7 @@ static void open_browse(void) { switch_screen(browser_screen); }
 static void open_playlists(void) { playlistpage_open(); }
 
 static lv_obj_t *tile_grid;
-static gui_config_t *grid_cfg;
+
 static void open_webdav(void) { webdav_open(grid_cfg, false); }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +373,7 @@ void music_init(gui_config_t *cfg) {
 	// Built empty and filled from the saved order. With more tiles than the
 	// three rows other sections have, the page scrolls to the rest.
 	grid_cfg = cfg;
+	webdav_init();
 	lv_obj_t *grid = gridpage_build(music_screen, cfg, NULL, 0, 2, 3, true);
 	tile_grid = grid;
 	gridpage_set_scrolling(grid);

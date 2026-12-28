@@ -95,15 +95,18 @@ typedef struct {
 	char cover[DAV_PATH];
 } directory_t;
 
-static bool entry(void *data, const char *path, bool dir) {
+static bool entry(void *data, const char *path, bool dir, const char *etag) {
 	directory_t *d = data;
 	if (stopped())
 		return false;
 	const char *name = strrchr(path, '/') + 1;
 	if (*name == '.')
 		return true;
-	if (dir)
+	if (dir) {
+		sqlite3_reset(d->folders);
+		sqlite3_bind_text(d->folders, 2, etag, -1, SQLITE_TRANSIENT);
 		return insert(d->folders, path);
+	}
 	if (playlist_is_playable_file(name)) {
 		d->count++;
 		return insert(d->songs, name);
@@ -127,7 +130,7 @@ static bool entry(void *data, const char *path, bool dir) {
 // B-tree. The pending directory queue stays on the card, even for a flat root.
 static bool index_dir(const char *path, const char *xml, int album) {
 	directory_t d = {0};
-	d.folders = prepare(stage, "INSERT OR IGNORE INTO folders VALUES(?)");
+	d.folders = prepare(stage, "INSERT OR IGNORE INTO folders(path,etag) VALUES(?,?)");
 	d.songs = prepare(stage, "INSERT INTO tracks(name,album) VALUES(?,?)");
 	if (d.songs)
 		sqlite3_bind_int(d.songs, 2, album);
@@ -138,7 +141,7 @@ static bool index_dir(const char *path, const char *xml, int album) {
 		return false;
 	if (!d.count)
 		return true;
-	sqlite3_stmt *s = prepare(stage, "INSERT INTO albums VALUES(?,?,?,?)");
+	sqlite3_stmt *s = prepare(stage, "INSERT INTO albums(id,path,cover,tracks) VALUES(?,?,?,?)");
 	if (!s)
 		return false;
 	sqlite3_bind_int(s, 1, album);
@@ -164,7 +167,18 @@ static bool db_path(char *out, size_t size) {
 	return n > 0 && (size_t)n < size;
 }
 
-static bool begin_scan(const char *temp) {
+bool dav_session(dav_client_t *c, char id[33], char db[640]) {
+	if (!db_path(db, 640))
+		return false;
+	pthread_mutex_lock(&lock);
+	*c = client;
+	strcpy(id, source);
+	pthread_mutex_unlock(&lock);
+	return id[0] != 0;
+}
+
+static bool previous;
+static bool begin_scan(const char *temp, const char *db) {
 	if (!available() || stopped())
 		return false;
 	char dir[640];
@@ -172,15 +186,67 @@ static bool begin_scan(const char *temp) {
 		return false;
 	mkdir(dir, 0755);
 	unlink(temp);
-	if (sqlite3_open(temp, &stage) != SQLITE_OK || !exec(stage, "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-256;"
-																"BEGIN;CREATE TABLE folders(path TEXT UNIQUE);"
-																"CREATE TABLE albums(id INTEGER PRIMARY KEY,path TEXT,cover TEXT,tracks INTEGER);"
-																"CREATE TABLE tracks(album INTEGER,name TEXT);"
-																"CREATE INDEX by_album ON tracks(album,name COLLATE NOCASE);"))
+	if (sqlite3_open(temp, &stage) != SQLITE_OK)
 		return false;
-	sqlite3_stmt *s = prepare(stage, "INSERT INTO folders VALUES(?)");
+	previous = false;
+	if (access(db, R_OK) == 0) {
+		sqlite3_stmt *att = prepare(stage, "ATTACH DATABASE ? AS old");
+		if (insert(att, db)) {
+			sqlite3_stmt *check = prepare(stage, "SELECT etag,added FROM old.folders,old.albums LIMIT 0");
+			previous = check != NULL;
+			sqlite3_finalize(check);
+		}
+		sqlite3_finalize(att);
+	}
+	if (!exec(stage, "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-256;"
+					 "BEGIN;CREATE TABLE folders(path TEXT UNIQUE,etag TEXT);"
+					 "CREATE TABLE albums(id INTEGER PRIMARY KEY,path TEXT UNIQUE,cover TEXT,tracks INTEGER,added INT DEFAULT (strftime('%s','now')));"
+					 "CREATE TABLE tracks(album INTEGER,name TEXT);"
+					 "CREATE INDEX by_album ON tracks(album,name COLLATE NOCASE);"))
+		return false;
+	sqlite3_stmt *s = prepare(stage, "INSERT INTO folders VALUES(?,'')");
 	bool ok = insert(s, client.root);
 	sqlite3_finalize(s);
+	return ok;
+}
+
+// A matching collection validator allows its direct entries to be copied.
+// Descendants are still visited. A server without validators gets a full scan.
+static bool reuse_dir(const char *path, int id) {
+	if (!previous || !strcmp(path, client.root))
+		return false;
+	sqlite3_stmt *s = prepare(stage, "SELECT 1 FROM folders f JOIN old.folders o ON o.path=f.path WHERE f.path=? AND f.etag<>'' AND f.etag=o.etag AND NOT EXISTS(SELECT 1 FROM old.folders WHERE path>=?||'/' AND path<?||'0')");
+	if (!s)
+		return false;
+	for (int i = 1; i <= 3; i++)
+		sqlite3_bind_text(s, i, path, -1, SQLITE_STATIC);
+	bool reuse = sqlite3_step(s) == SQLITE_ROW;
+	sqlite3_finalize(s);
+	if (!reuse)
+		return false;
+	s = prepare(stage, "INSERT INTO albums SELECT ?,path,cover,tracks,added FROM old.albums WHERE path=?");
+	if (!s)
+		return false;
+	sqlite3_bind_int(s, 1, id);
+	sqlite3_bind_text(s, 2, path, -1, SQLITE_STATIC);
+	bool ok = sqlite3_step(s) == SQLITE_DONE;
+	sqlite3_finalize(s);
+	if (!ok)
+		return false;
+	if (!sqlite3_changes(stage))
+		return true;
+	s = prepare(stage, "INSERT INTO tracks SELECT ?,name FROM old.tracks WHERE album=(SELECT id FROM old.albums WHERE path=?)");
+	if (!s)
+		return false;
+	sqlite3_bind_int(s, 1, id);
+	sqlite3_bind_text(s, 2, path, -1, SQLITE_STATIC);
+	ok = sqlite3_step(s) == SQLITE_DONE;
+	sqlite3_finalize(s);
+	if (ok) {
+		pthread_mutex_lock(&lock);
+		state.albums++;
+		pthread_mutex_unlock(&lock);
+	}
 	return ok;
 }
 
@@ -198,7 +264,69 @@ static bool next_folder(int last, char *path) {
 	return rc == SQLITE_ROW || rc == SQLITE_DONE;
 }
 
-static bool ignore_entry(void *ctx, const char *path, bool dir) { return !stopped(); }
+static dav_dirs_t dirs;
+static dav_client_t browsing;
+static bool collect_dir(void *ctx, const char *path, bool dir, const char *etag) {
+	if (stopped())
+		return false;
+	if (!dir)
+		return true;
+	const char *name = strrchr(path, '/') + 1;
+	if (name[0] == '.')
+		return true;
+	int i = dirs.count++ - dirs.start;
+	if (i >= 0 && i < DAV_DIR_PAGE) {
+		if (strlen(name) >= sizeof(dirs.names[i]))
+			return false;
+		strcpy(dirs.names[i], name);
+	}
+	return true;
+}
+static void *browse_worker(void *arg) {
+	thread_be_background("dav folders");
+	char *body = NULL;
+	size_t n = 0;
+	int status = 0;
+	bool ok = dav_request(&browsing, browsing.root, true, &body, &n, &status) && dav_parse(&browsing, browsing.root, body, collect_dir, NULL);
+	free(body);
+	pthread_mutex_lock(&lock);
+	state.running = false;
+	state.status = status;
+	state.message = ok && !cancelled ? "connected" : "dav_failed";
+	pthread_mutex_unlock(&lock);
+	return NULL;
+}
+bool dav_browse(const dav_account_t *a, const char *folder, int first) {
+	if (strlen(folder) >= sizeof(dirs.path))
+		return false;
+	dav_account_t copy = *a;
+	strcpy(copy.folder, folder);
+	pthread_mutex_lock(&lock);
+	bool ok = false;
+	if (!state.running && dav_client_init(&browsing, &copy)) {
+		dirs = (dav_dirs_t){.start = first};
+		strcpy(dirs.path, folder);
+		cancelled = false;
+		pthread_t t;
+		if (!pthread_create(&t, NULL, browse_worker, NULL)) {
+			state = (dav_state_t){.running = true, .revision = state.revision};
+			pthread_detach(t);
+			ok = true;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
+bool dav_browse_result(dav_dirs_t *out) {
+	pthread_mutex_lock(&lock);
+	bool ok = !state.running && state.message && !strcmp(state.message, "connected");
+	if (ok)
+		*out = dirs;
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
+
+static bool ignore_entry(void *ctx, const char *path, bool dir, const char *etag) { return !stopped(); }
 
 static void *scan(void *arg) {
 	thread_be_background("webdav");
@@ -212,7 +340,7 @@ static void *scan(void *arg) {
 		bool ok = db_path(db, sizeof(db));
 		if (ok) {
 			snprintf(temp, sizeof(temp), "%s.part", db);
-			ok = begin_scan(temp);
+			ok = begin_scan(temp, db);
 		}
 		pthread_mutex_unlock(&io);
 		if (!ok)
@@ -223,7 +351,12 @@ static void *scan(void *arg) {
 		size_t len = 0;
 		status = 0;
 		bool ok = false;
-		for (int attempt = 0; attempt < 3 && !stopped(); attempt++) {
+		if (!test) {
+			pthread_mutex_lock(&io);
+			ok = stage && available() && !stopped() && reuse_dir(path, dav_state().albums + 1);
+			pthread_mutex_unlock(&io);
+		}
+		for (int attempt = 0; !ok && attempt < 3 && !stopped(); attempt++) {
 			status = 0;
 			ok = dav_request(&client, path, true, &body, &len, &status);
 			if (ok || test || attempt == 2 || (status >= 300 && status < 500 && status != 429))
@@ -245,7 +378,7 @@ static void *scan(void *arg) {
 		}
 		pthread_mutex_lock(&io);
 		if (!stopped() && stage && available()) {
-			ok = index_dir(path, body, dav_state().albums + 1);
+			ok = !body || index_dir(path, body, dav_state().albums + 1);
 			if (!ok)
 				message = sqlite3_errcode(stage) == SQLITE_OK ? "dav_failed" : "card_write_failed";
 			if (ok)
@@ -269,7 +402,12 @@ static void *scan(void *arg) {
 finish:
 	pthread_mutex_lock(&io);
 	if (stage) {
-		bool done = complete && !stopped() && available() && exec(stage, "DROP TABLE folders;COMMIT;");
+		bool done = complete && !stopped() && available();
+		if (done && previous)
+			done = exec(stage, "UPDATE albums SET added=coalesce((SELECT added FROM old.albums a WHERE a.path=albums.path),added)");
+		done = done && !stopped() && available() && exec(stage, "COMMIT;");
+		if (previous)
+			exec(stage, "DETACH DATABASE old");
 		if (sqlite3_close(stage) != SQLITE_OK)
 			done = false;
 		stage = NULL;
