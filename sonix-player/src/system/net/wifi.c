@@ -1,4 +1,6 @@
 #include "wifi.h"
+#include "linkstats.h"
+#include "src/system/remote/squeezelite.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -499,13 +501,14 @@ static void read_saved_networks(char *buf, size_t size) {
 	wpa1("list_networks", buf, size);
 }
 
-static void read_status(char *buf, size_t size) {
+static bool read_status(char *buf, size_t size) {
 	// sys_server rewrites the status file only when asked, so wpa_cli is the
 	// fresher of the two here and goes first.
 	if (wpa1("status", buf, size) == 0 && strstr(buf, "wpa_state=")) {
-		return;
+		return true;
 	}
 	slurp(WIFI_STATUS_FILE, buf, size);
+	return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,6 +1186,19 @@ static void do_forget(const char *ssid) {
 
 // The periodic read: link state, signal strength, and a DHCP request if
 // association happened without an address.
+static const char *radio_module(void) {
+	static const char *name;
+	if (!name) {
+		FILE *file = fopen("/sys/devices/platform/bcm_wlbt_power/chipvendor", "r");
+		if (file) {
+			unsigned vendor;
+			if (fscanf(file, "%x", &vendor) == 1) name = vendor == 0x81 ? "AW-NB372SM" : "AP6212A";
+			fclose(file);
+		}
+	}
+	return name;
+}
+
 static void poll_status(void) {
 	static char buf[2048];
 	static uint32_t last_dhcp;
@@ -1190,9 +1206,9 @@ static void poll_status(void) {
 	wifi_status_t status;
 	memset(&status, 0, sizeof(status));
 
-	read_status(buf, sizeof(buf));
+	bool fresh = read_status(buf, sizeof(buf));
 
-	char state[32];
+	char state[32] = {0};
 	if (!status_field(buf, "wpa_state", state, sizeof(state))) {
 		status.state = WIFI_STATE_ON; // radio up, but the supplicant is not answering
 	} else if (strcmp(state, "COMPLETED") == 0) {
@@ -1209,12 +1225,19 @@ static void poll_status(void) {
 	status_field(buf, "ip_address", status.ip, sizeof(status.ip));
 	status_field(buf, "address", status.mac, sizeof(status.mac));
 
+	link_sample_t sample = {.state = status.state, .module = radio_module()};
 	if (status.state == WIFI_STATE_CONNECTED) {
-		char signal_buf[512];
-		char rssi[16];
-		if (wpa1("signal_poll", signal_buf, sizeof(signal_buf)) == 0 &&
-			status_field(signal_buf, "RSSI", rssi, sizeof(rssi))) {
-			status.signal = atoi(rssi);
+		char signal_buf[512], value[16];
+		sample.has_ip = status.ip[0] != 0;
+		if (status_field(buf, "freq", value, sizeof(value))) sample.mhz = atoi(value);
+		if (wpa1("signal_poll", signal_buf, sizeof(signal_buf)) == 0) {
+			if (status_field(signal_buf, "RSSI", value, sizeof(value))) {
+				status.signal = atoi(value);
+				if (status.signal < 0 && status.signal > -127) sample.rssi = status.signal;
+			}
+			if (status_field(signal_buf, "LINKSPEED", value, sizeof(value))) sample.mbps = atoi(value);
+			if (status_field(signal_buf, "FREQUENCY", value, sizeof(value)) && atoi(value) > 0)
+				sample.mhz = atoi(value);
 		}
 		status.bars = status.signal ? bars_for(status.signal) : 3;
 
@@ -1238,6 +1261,12 @@ static void poll_status(void) {
 		g_status.state = WIFI_STATE_OFF;
 	} else {
 		g_status = status;
+		// The fallback status file may describe an earlier connection.
+		if (fresh && state[0]) {
+			bool down = !strcmp(state, "DISCONNECTED") || !strcmp(state, "INACTIVE") ||
+						!strcmp(state, "INTERFACE_DISABLED");
+			linkstats_sample(sample, down);
+		}
 	}
 	bool now_online = g_status.state == WIFI_STATE_CONNECTED && g_status.ip[0] != '\0';
 	pthread_mutex_unlock(&lock);
@@ -1276,6 +1305,17 @@ static void post_job(const job_t *job) {
 	pthread_mutex_unlock(&lock);
 }
 
+static void radio_tick(bool enabled) {
+	static uint32_t last_play;
+	bool active = enabled && sq_enabled();
+	uint32_t now = now_ms();
+	// Allow a short pause between tracks and through an empty PCM buffer.
+	if (!active || sq_mode() == SQ_STANDARD) last_play = 0;
+	else if (sq_rate() || sq_buffer_ms() >= 0) last_play = now;
+	else if (now - last_play > 3000) last_play = 0;
+	linkstats_power(wifi_ps_update(WIFI_IFACE, last_play != 0));
+}
+
 static void *wifi_worker(void *arg) {
 	(void)arg;
 	thread_be_background("wifi");
@@ -1294,7 +1334,7 @@ static void *wifi_worker(void *arg) {
 			// tv_sec: a two-second poll is 2,000,000,000 ns, and adding that
 			// straight to tv_nsec overflows a 32-bit long.
 			struct timespec deadline;
-			deadline_in_ms(&deadline, !g_enabled ? IDLE_WAIT_MS
+			deadline_in_ms(&deadline, !g_enabled ? IDLE_WAIT_MS : sq_enabled() ? 1000
 												 : (power_screen_is_on() ? STATUS_POLL_MS : STATUS_POLL_STANDBY_MS));
 			pthread_cond_timedwait(&wake, &lock, &deadline);
 			have_job = take_job(&job);
@@ -1302,6 +1342,7 @@ static void *wifi_worker(void *arg) {
 		bool enabled = g_enabled;
 		pthread_mutex_unlock(&lock);
 
+		radio_tick(enabled);
 		if (have_job) {
 			switch (job.type) {
 			case JOB_POWER:
@@ -1412,6 +1453,7 @@ static void set_enabled(bool on, bool remember) {
 	if (!on) {
 		memset(&g_status, 0, sizeof(g_status));
 		g_status.state = WIFI_STATE_OFF;
+		linkstats_sample((link_sample_t){0}, true);
 		g_network_count = 0;
 		g_serial++;
 	}

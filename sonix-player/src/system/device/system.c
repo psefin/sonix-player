@@ -25,6 +25,7 @@
 #include "src/system/device/sysinfo.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/bluetooth/btlog.h"
+#include "src/system/remote/roon_diag.h"
 #include "src/system/bluetooth/btplayer.h"
 #include "src/system/audio/audio.h"
 #include "src/system/audio/alsa-controls.h"
@@ -824,6 +825,7 @@ static void card_databases_detach(void) {
 	podcaststate_set_root(NULL);
 
 	logging_suspend_for_usb(); // closes the on-card log file
+	roon_log_release();
 	btlog_card_release();
 	library_close();
 	audiobookdb_close();
