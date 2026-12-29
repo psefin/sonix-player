@@ -23,6 +23,7 @@
 typedef struct {
 	char url[QOBUZART_URL_MAX];
 	int size;
+	art_loader_t load;
 
 	uint32_t generation; // bumped by every request and every release
 	bool pending;
@@ -163,6 +164,7 @@ static void *worker_main(void *arg) {
 		char url[QOBUZART_URL_MAX];
 		memcpy(url, slot->url, sizeof(url));
 		int size = slot->size;
+		art_loader_t load = slot->load;
 		uint32_t generation = slot->generation;
 
 		slot->pending = false;
@@ -173,7 +175,9 @@ static void *worker_main(void *arg) {
 		cover_image_t image;
 		memset(&image, 0, sizeof(image));
 		bool found = false;
-		if (art_path(url, path, sizeof(path)) && fetch(url, path)) {
+		if (load) {
+			found = load(url, size, &image);
+		} else if (art_path(url, path, sizeof(path)) && fetch(url, path)) {
 			found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
 			if (!found) {
 				// Downloaded but undecodable is a different fault from never
@@ -249,6 +253,10 @@ static void take_pool_locked(const void *owner) {
 }
 
 void qobuzart_request(const void *owner, int slot_index, const char *url, int size) {
+	qobuzart_request_with(owner, slot_index, url, size, NULL);
+}
+
+void qobuzart_request_with(const void *owner, int slot_index, const char *url, int size, art_loader_t load) {
 	if (slot_index < 0 || slot_index >= QOBUZART_SLOTS || !url || !url[0] || size <= 0) {
 		return;
 	}
@@ -264,7 +272,7 @@ void qobuzart_request(const void *owner, int slot_index, const char *url, int si
 	// stops owning it, so without the found check reopening the same list would
 	// drop the request as already done with nothing left to hand over, and the
 	// rows would stay grey.
-	if (slot->done && slot->found && slot->size == size && strcmp(slot->url, url) == 0) {
+	if (slot->done && slot->found && slot->size == size && slot->load == load && strcmp(slot->url, url) == 0) {
 		pthread_mutex_unlock(&lock);
 		return;
 	}
@@ -272,6 +280,7 @@ void qobuzart_request(const void *owner, int slot_index, const char *url, int si
 	reset_locked(slot);
 	snprintf(slot->url, sizeof(slot->url), "%s", url);
 	slot->size = size;
+	slot->load = load;
 	slot->pending = true;
 	pthread_cond_signal(&wakeup);
 	pthread_mutex_unlock(&lock);

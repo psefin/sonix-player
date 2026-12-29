@@ -702,7 +702,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// success is read from the status code, and that code is 204.
 	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
 	if (!ok_status && !(want_error_body && status >= 400 && status < 500)) {
-		fprintf(stderr, "http: %s%s -> status %d\n", u->host, u->path, status);
+		fprintf(stderr, "http: %s%s -> status %d\n", u->host, req->private_headers ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
 		if (!last_error[0]) {
@@ -734,7 +734,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 				// Less than promised: the response is broken, not short.
 				// Delivering it anyway means half a JPEG or, worse, an audio
 				// segment with a hole in it, accepted as good and cached.
-				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, u->path);
+				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->private_headers ? "" : u->path);
 				conn_close(&conn);
 				free(body.data);
 				return false;
@@ -757,7 +757,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 			body.used = 0;
 		} else {
-			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, u->path, status);
+			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, req->private_headers ? "" : u->path, status);
 			return false;
 		}
 	}
@@ -828,6 +828,15 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 			return false;
 		}
 
+		if (hop_req.private_headers && (strpbrk(location, "\r\n") || !strncmp(location, "//", 2)))
+			return false;
+		if (hop_req.private_headers && location[0] != '/') {
+			url_t next;
+			if (!url_parse(location, &next) || !next.secure)
+				return false;
+			if (strcasecmp(u.host, next.host) || u.port != next.port)
+				hop_req.extra_headers = NULL;
+		}
 		// Always on 303, and on 301/302 for anything that is not GET or HEAD:
 		// the target is fetched with a GET and no body. That is what browsers
 		// have done for twenty years and what servers assume -- re-sending a
@@ -867,8 +876,7 @@ static conn_t stream_conn(http_stream_t *st) {
 	return c;
 }
 
-static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out,
-							 char *location, size_t location_size) {
+static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out, char *location, size_t location_size, const char *auth, long offset) {
 	url_t u;
 	if (!url_parse(url, &u)) {
 		return false;
@@ -890,15 +898,18 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	char host_header[300];
 	host_header_value(&u, host_header, sizeof(host_header));
 
-	char request[2600];
+	char range[80] = "";
+	if (offset > 0)
+		snprintf(range, sizeof(range), "Range: bytes=%ld-\r\n", offset);
+	char request[4096];
 	int n = snprintf(request, sizeof(request),
 					 "GET %s HTTP/1.0\r\n" // 1.0: no chunking, no keep-alive to argue about
 					 "Host: %s\r\n"
 					 "User-Agent: " HTTP_USER_AGENT "\r\n"
-					 "Icy-MetaData: 1\r\n"
+					 "%s%s"
 					 "Accept: */*\r\n"
 					 "\r\n",
-					 u.path, host_header);
+					 u.path, host_header, auth ? auth : "Icy-MetaData: 1\r\n", range);
 	// As above: snprintf returns what it would have written, not what it did.
 	if (n <= 0 || (size_t)n >= sizeof(request) || !conn_write_all(&conn, request, (size_t)n)) {
 		conn_close(&conn);
@@ -915,7 +926,9 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 		conn_close(&conn);
 		return false;
 	}
-	if (status != 200) {
+	char info[128];
+	long start = 0, end = 0, total = 0;
+	if ((auth && header_value(headers, "Transfer-Encoding", info, sizeof(info)) && strcasestr(info, "chunked")) || (offset ? (status != 206 || !header_value(headers, "Content-Range", info, sizeof(info)) || sscanf(info, "bytes %ld-%ld/%ld", &start, &end, &total) != 3 || start != offset || end < start || end != total - 1) : status != 200)) {
 		conn_close(&conn);
 		return false;
 	}
@@ -949,8 +962,9 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	return true;
 }
 
-bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
-	if (!st || !url) {
+bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) { return http_file_open(st, url, timeout_secs, NULL, 0); }
+bool http_file_open(http_stream_t *st, const char *url, int timeout_secs, const char *auth, long offset) {
+	if (!st || !url || (auth && strncmp(url, "https://", 8))) {
 		return false;
 	}
 	memset(st, 0, sizeof(*st));
@@ -963,13 +977,24 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		int status = 0;
 		char location[2048] = "";
-		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location))) {
+		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location), auth, offset)) {
 			return true;
 		}
 		if (status < 300 || status >= 400 || !location[0]) {
 			return false;
 		}
 
+		if (auth) {
+			url_t from, to;
+			if (strpbrk(location, "\r\n") || !strncmp(location, "//", 2))
+				return false;
+			if (location[0] != '/') {
+				if (!url_parse(current, &from) || !url_parse(location, &to) || !to.secure)
+					return false;
+				if (strcasecmp(from.host, to.host) || from.port != to.port)
+					auth = "";
+			}
+		}
 		if (location[0] == '/') {
 			url_t u;
 			if (!url_parse(current, &u)) {

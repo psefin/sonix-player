@@ -109,6 +109,9 @@ typedef struct {
 	// never NULL, so the caller always frees the same way.
 	bool allow_empty_body;
 
+	// A redirect may point to a different host. Only follow HTTPS redirects
+	// and discard extra headers when leaving the original authority.
+	bool private_headers;
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.
@@ -168,6 +171,8 @@ typedef struct {
 // headers and stops there. Returns false if the URL is neither http:// nor
 // https://, the host does not resolve, the connection or the TLS handshake
 // fails, or the status is not 200.
+// Authenticated HTTPS downloads. An offset requires an exact Content-Range.
+bool http_file_open(http_stream_t *st, const char *url, int timeout_secs, const char *auth, long offset);
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the

@@ -1,4 +1,5 @@
 #include "music.h"
+#include "webdavpage.h"
 
 #include "lvgl/lvgl.h"
 
@@ -24,11 +25,17 @@
 #include "src/system/library/library.h"
 
 lv_obj_t *music_screen;
+static gui_config_t *grid_cfg;
 
 // The index tiles load their list from the database and then switch screen,
 // so each gets a tiny opener instead of a target screen pointer.
 static void open_all_tracks(void) { medialist_open(tr("music_all_tracks"), LIBRARY_LIST_TRACKS, LIBRARY_FILTER_NONE, NULL); }
-static void open_albums(void) { medialist_open(tr("albums"), LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL); }
+static void open_albums(void) {
+	if (*config_get("webdav", "user", ""))
+		webdav_albums(grid_cfg);
+	else
+		medialist_open(tr("albums"), LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL);
+}
 static void open_artists(void) { medialist_open(tr("artists"), LIBRARY_LIST_ARTISTS, LIBRARY_FILTER_NONE, NULL); }
 static void open_album_artists(void) {
 	medialist_open(tr("music_album_artists"), LIBRARY_LIST_ALBUM_ARTISTS, LIBRARY_FILTER_NONE, NULL);
@@ -45,7 +52,8 @@ static void open_browse(void) { switch_screen(browser_screen); }
 static void open_playlists(void) { playlistpage_open(); }
 
 static lv_obj_t *tile_grid;
-static gui_config_t *grid_cfg;
+
+static void open_webdav(void) { webdav_open(grid_cfg, false); }
 
 // ---------------------------------------------------------------------------
 // Which tiles, in which order
@@ -73,6 +81,7 @@ static const struct {
 	[MUSIC_TILE_MOST_PLAYED] = {"most_played",
 								{"music_most_played", &icon_menu_most_played, NULL, open_most_played}},
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
+	[MUSIC_TILE_WEBDAV] = {"webdav", {"dav_name", &icon_menu_wifi_transfer, NULL, open_webdav}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
 };
 
@@ -316,7 +325,7 @@ static void show_tiles_or_panel(void) {
 		gridpage_show_no_card(tile_grid, empty_panel, show_tiles_or_panel);
 		return;
 	}
-	bool empty = !library_scan_running() && library_track_count() == 0;
+	bool empty = !library_scan_running() && library_track_count() == 0 && !*config_get("webdav", "user", "");
 	gridpage_show_empty(tile_grid, empty_panel, empty);
 	// More tiles than the screen holds: the scrollbar shows for a moment, and
 	// the chevron, while there is more below where the page stands.
@@ -364,6 +373,7 @@ void music_init(gui_config_t *cfg) {
 	// Built empty and filled from the saved order. With more tiles than the
 	// three rows other sections have, the page scrolls to the rest.
 	grid_cfg = cfg;
+	webdav_init();
 	lv_obj_t *grid = gridpage_build(music_screen, cfg, NULL, 0, 2, 3, true);
 	tile_grid = grid;
 	gridpage_set_scrolling(grid);

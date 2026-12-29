@@ -1,4 +1,6 @@
 #include "search.h"
+#include "src/system/core/config.h"
+#include "webdavpage.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -820,12 +822,28 @@ static void refresh_theme(void) {
 
 // ---------------------------------------------------------------------------
 
-void search_open(void) { switch_screen(search_screen); }
+static lv_obj_t *cloud;
+static void cloud_search(lv_event_t *e) { webdav_search(lv_event_get_user_data(e), lv_textarea_get_text(field)); }
+void search_open(void) {
+	lv_obj_set_hidden(cloud, !*config_get("webdav", "user", ""));
+	switch_screen(search_screen);
+}
 
 void search_init(gui_config_t *cfg) {
 	search_screen = lv_obj_create(NULL);
 	lv_obj_add_style(search_screen, &theme_style_screen, 0);
-	settingsrow_title(search_screen, cfg, "search_2");
+	lv_obj_t *heading = settingsrow_title(search_screen, cfg, "search_2");
+	settingsrow_title_corner_slots(heading, cfg, 2);
+	cloud = lv_button_create(search_screen);
+	lv_obj_remove_style_all(cloud);
+	lv_obj_set_size(cloud, 124, 56);
+	lv_obj_align(cloud, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
+	lv_obj_t *mark = lv_label_create(cloud);
+	lv_obj_add_style(mark, &theme_style_text, 0);
+	lv_obj_set_style_text_font(mark, &font_ui_22, 0);
+	lv_label_set_text(mark, tr("dav_name"));
+	lv_obj_center(mark);
+	lv_obj_add_event_cb(cloud, cloud_search, LV_EVENT_CLICKED, cfg);
 
 	int top = settingsrow_content_top(cfg);
 	int keyboard_h = 316; // tall enough for honest fingertip-sized keys
