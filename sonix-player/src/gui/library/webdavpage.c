@@ -154,7 +154,7 @@ void webdav_init(void) {
 	auto_sync = config_get_bool("webdav", "auto_sync", false);
 	lv_timer_create(sync_tick, 15000, NULL);
 	for (int i = 0; i < 4; i++) {
-		const char *def = i == 0 ? "https://webdav.123pan.cn/webdav" : i == 3 ? "/" : "";
+		const char *def = i == 3 ? "/" : "";
 		snprintf(fields[i], 128, "%s", config_get("webdav", keys[i], def));
 	}
 	limit_mb = config_get_int("webdav", "cache_mb", 4096);
