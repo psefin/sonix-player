@@ -2,6 +2,7 @@
 #include "roon_native.h"
 #include "../core/json.h"
 #include <stdio.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -22,7 +23,9 @@
 
 typedef struct {
 	int fd;
-	unsigned serial, refresh, image, queue_id;
+	unsigned serial, refresh, image, queue_id, browse_id;
+	long browse_start;
+	bool loading;
 	bool queue_dirty, queue_failed;
 	char core[128], zone[128], token[512], output[128];
 	bool unsaved;
@@ -51,6 +54,167 @@ static bool request(session_t *s, const char *method, const char *body) {
 	int n = snprintf(msg, sizeof(msg), "MOO/1 REQUEST %s\nRequest-Id: %u\n%s\n%s",
 					 method, ++s->serial, headers, body ? body : "");
 	return n > 0 && n < (int)sizeof(msg) && roon_send(s->fd, 2, msg, n);
+}
+
+// Roon owns the navigation stack. Only keep one page and one outstanding
+// request. The UI never handles server keys or writes to the socket.
+#define BROWSE "com.roonlabs.browse:1/"
+static pthread_mutex_t library_lock = PTHREAD_MUTEX_INITIALIZER;
+static sq_library_t library;
+static char keys[SQ_PAGE_SIZE][768], browse_args[2048];
+static bool load_page;
+static long now_sec(void);
+
+bool sq_library_read(sq_library_t *out) {
+	pthread_mutex_lock(&library_lock);
+	bool changed = out->revision != library.revision;
+	if (changed) *out = library;
+	pthread_mutex_unlock(&library_lock);
+	return changed;
+}
+
+static void page_args(int offset) {
+	load_page = true;
+	snprintf(browse_args, sizeof(browse_args),
+		"\"offset\":%d,\"count\":%d,\"set_display_offset\":%d", offset, SQ_PAGE_SIZE, offset);
+}
+
+bool sq_browse(unsigned revision, int command, const char *input) {
+	char escaped[768];
+	size_t n = 0;
+	for (const unsigned char *p = (const unsigned char *)input; p && *p; p++) {
+		if (*p < 32 || n + 2 >= sizeof(escaped)) return false;
+		if (*p == '"' || *p == '\\') escaped[n++] = '\\';
+		escaped[n++] = *p;
+	}
+	escaped[n] = 0;
+	pthread_mutex_lock(&library_lock);
+	bool ok = false;
+	if (!sq_enabled() || library.busy || revision != library.revision) goto done;
+	load_page = false;
+	if (command == SQ_ROOT) strcpy(browse_args, "\"pop_all\":true");
+	else if (command == SQ_UP && library.level > 0) strcpy(browse_args, "\"pop_levels\":1");
+	else if (command == SQ_PREV_PAGE && library.offset > 0)
+		page_args(library.offset > SQ_PAGE_SIZE ? library.offset - SQ_PAGE_SIZE : 0);
+	else if (command == SQ_NEXT_PAGE && library.count && library.count < library.total - library.offset)
+		page_args(library.offset + library.count);
+	else if (command >= 0 && command < library.count && library.items[command].selectable &&
+			 library.items[command].input == (n != 0)) {
+		snprintf(browse_args, sizeof(browse_args), "\"item_key\":\"%s\",\"set_display_offset\":%d%s%s%s",
+			keys[command], library.offset, n ? ",\"input\":\"" : "", escaped, n ? "\"" : "");
+	} else goto done;
+	library.busy = true;
+	library.failed = false;
+	library.message[0] = 0;
+	library.revision++;
+	ok = true;
+done:
+	pthread_mutex_unlock(&library_lock);
+	return ok;
+}
+
+static void library_reset(session_t *s) {
+	pthread_mutex_lock(&library_lock);
+	s->browse_id = 0;
+	browse_args[0] = 0;
+	library = (sq_library_t){.revision = library.revision + 1, .failed = true};
+	pthread_mutex_unlock(&library_lock);
+}
+
+static bool sync_library(session_t *s) {
+	if (s->browse_id) {
+		if (now_sec() - s->browse_start > 12) library_reset(s);
+		return true;
+	}
+	char body[2400];
+	pthread_mutex_lock(&library_lock);
+	if (!browse_args[0]) {
+		pthread_mutex_unlock(&library_lock);
+		return true;
+	}
+	s->loading = load_page;
+	if (s->loading)
+		snprintf(body, sizeof(body), "{\"hierarchy\":\"browse\",%s}", browse_args);
+	else
+		snprintf(body, sizeof(body), "{\"hierarchy\":\"browse\",\"zone_or_output_id\":\"%s\",%s}",
+			s->output, browse_args);
+	browse_args[0] = 0;
+	pthread_mutex_unlock(&library_lock);
+	if (!s->track.online) {
+		library_reset(s);
+		return true;
+	}
+	s->browse_id = s->serial + 1;
+	s->browse_start = now_sec();
+	return request(s, s->loading ? BROWSE "load" : BROWSE "browse", body);
+}
+
+static bool library_page(json_doc_t *d, int root) {
+	int list = json_get(d, root, "list"), rows = json_get(d, root, "items");
+	long offset = json_obj_long(d, root, "offset", 0), total = json_obj_long(d, list, "count", -1);
+	int count = json_len(d, rows);
+	if (rows < 0 || d->toks[rows].type != JSON_ARRAY || count > SQ_PAGE_SIZE ||
+		offset < 0 || total < offset || total > INT_MAX || count > total - offset || (!count && offset < total)) return false;
+	library.count = count;
+	library.offset = offset;
+	library.total = total;
+	library.level = json_obj_long(d, list, "level", 0);
+	json_obj_str(d, list, "title", library.title, sizeof(library.title));
+	for (int i = 0; i < count; i++) {
+		int row = json_at(d, rows, i), key = json_get(d, row, "item_key");
+		int prompt = json_get(d, row, "input_prompt");
+		char hint[32];
+		json_obj_str(d, row, "hint", hint, sizeof(hint));
+		json_obj_str(d, row, "title", library.items[i].title, sizeof(library.items[i].title));
+		json_obj_str(d, row, "subtitle", library.items[i].subtitle, sizeof(library.items[i].subtitle));
+		library.items[i].action = !strcmp(hint, "action");
+		library.items[i].input = prompt >= 0 && d->toks[prompt].type == JSON_OBJECT;
+		library.items[i].selectable = false;
+		if (key < 0 || d->toks[key].type != JSON_STRING || !strcmp(hint, "header") ||
+			json_obj_bool(d, prompt, "is_password", false)) continue;
+		// Retain the JSON string's original escaping, never truncate an opaque key.
+		int len = d->toks[key].end - d->toks[key].start;
+		if (len <= 0 || len >= (int)sizeof(keys[i])) continue;
+		memcpy(keys[i], d->text + d->toks[key].start, len);
+		keys[i][len] = 0;
+		library.items[i].selectable = true;
+	}
+	return true;
+}
+
+static void library_message(session_t *s, const char *name, char *body) {
+	s->browse_id = 0;
+	json_doc_t d;
+	if (strcmp(name, "Success") || !json_parse(body, &d)) {
+		library_reset(s);
+		return;
+	}
+	int root = json_root(&d);
+	pthread_mutex_lock(&library_lock);
+	library.busy = false;
+	if (s->loading) {
+		library.failed = !library_page(&d, root);
+	} else {
+		char action[32];
+		json_obj_str(&d, root, "action", action, sizeof(action));
+		if (!strcmp(action, "list")) {
+			int list = json_get(&d, root, "list");
+			long offset = json_obj_long(&d, list, "display_offset", 0);
+			if (offset < 0 || offset >= json_obj_long(&d, list, "count", 0)) offset = 0;
+			page_args(offset <= INT_MAX ? offset : 0);
+			library.busy = true;
+		} else if (!strcmp(action, "replace_item") || !strcmp(action, "remove_item")) {
+			page_args(library.offset);
+			library.busy = true;
+		} else if (!strcmp(action, "message") || !strcmp(action, "none")) {
+			json_obj_str(&d, root, "message", library.message, sizeof(library.message));
+			library.failed = json_obj_bool(&d, root, "is_error", false);
+		} else library.failed = true;
+	}
+	if (library.failed) library.count = library.level = library.total = library.offset = 0;
+	library.revision++;
+	pthread_mutex_unlock(&library_lock);
+	json_free(&d);
 }
 
 static atomic_bool queue_visible;
@@ -141,9 +305,9 @@ static bool register_client(session_t *s, json_doc_t *d) {
 	char body[1536];
 	snprintf(body, sizeof(body),
 		"{\"extension_id\":\"org.sonix.r3proii.native\",\"display_name\":\"" OUTPUT "\","
-		"\"display_version\":\"0.8.0\",\"publisher\":\"Sonix Player\",\"email\":\"\","
+		"\"display_version\":\"0.10.2\",\"publisher\":\"Sonix Player\",\"email\":\"\","
 		"\"required_services\":[\"com.roonlabs.transport:2\",\"com.roonlabs.image:1\"],"
-		"\"optional_services\":[],\"provided_services\":[\"com.roonlabs.ping:1\"]%s}", auth);
+		"\"optional_services\":[\"com.roonlabs.browse:1\"],\"provided_services\":[\"com.roonlabs.ping:1\"]%s}", auth);
 	sq_publish(&s->track, "Enable in Roon > Extensions");
 	return request(s, REG "register", body);
 }
@@ -212,6 +376,7 @@ static void load_binding(session_t *s) {
 }
 
 static void reset_track(session_t *s, const char *status) {
+	library_reset(s);
 	s->queue_dirty = true;
 	s->track = (sq_track_t){0};
 	s->image = 0;
@@ -365,6 +530,10 @@ static bool message(session_t *s, char *msg, size_t n) {
 		return roon_send(s->fd, 2, reply, size);
 	}
 	if (!id) return false;
+	if (id == s->browse_id) {
+		library_message(s, name, body);
+		return true;
+	}
 	if (id == s->queue_id) {
 		queue_message(s, name, body);
 		return true;
@@ -414,7 +583,7 @@ static void session(int fd) {
 	long last = now_sec(), ping = last;
 	while (sq_enabled()) {
 		char action[32];
-		if (!select_pending(&s) || !sync_queue(&s)) break;
+		if (!select_pending(&s) || !sync_queue(&s) || !sync_library(&s)) break;
 		if (s.track.online && sq_pop(action) && !control(&s, action)) break;
 		int ready = roon_ready(fd, 100);
 		if (ready < 0) break;
@@ -433,6 +602,7 @@ static void session(int fd) {
 			ping = now;
 		}
 	}
+	library_reset(&s);
 }
 
 void roon_native_run(void) {

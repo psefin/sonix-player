@@ -91,4 +91,13 @@ void logging_child_stdio(void);
 // log, as "kernel:" lines. Call about once a second, from one thread.
 void logging_follow_kernel(void);
 
+// Process totals of brcmfmac SDIO sequence, header checksum and bus abort
+// reports. Overruns count gaps in /dev/kmsg, not the number of lost records.
+typedef struct {
+	unsigned seq, header, bus, overruns;
+	bool available;
+} log_sdio_t;
+
+log_sdio_t log_sdio_stats(void);
+
 #endif /* LOGGING_H */

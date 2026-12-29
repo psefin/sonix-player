@@ -18,6 +18,7 @@
 #include "src/system/library/library.h"
 #include "src/system/core/logging.h"
 #include "src/system/bluetooth/btlog.h"
+#include "src/system/remote/roon_diag.h"
 #include "src/system/device/sysserver.h"
 #include "src/system/audio/usbaudio.h"
 #include "src/system/core/utils.h"
@@ -708,6 +709,7 @@ static void storage_export(void) {
 	library_close();
 	audiobookdb_close();
 	logging_suspend_for_usb();
+	roon_log_release();
 	btlog_card_release();
 
 	if (sysserver_available()) {

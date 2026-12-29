@@ -18,6 +18,7 @@
 #include "src/gui/shell/topbar.h"
 #include "src/system/core/lang.h"
 #include "src/system/net/wifi.h"
+#include "src/system/remote/squeezelite.h"
 
 lv_obj_t *wifisettings_screen;
 
@@ -564,6 +565,13 @@ static void switch_changed_cb(lv_event_t *e) {
 // broken button, so the button is dead until this is true.
 static bool radio_ready(void) { return wifi_get_enabled() && !wifi_busy(); }
 
+static void automatic_scan(void) {
+	wifi_status_t status;
+	wifi_get_status(&status);
+	if (sq_enabled() && sq_mode() != SQ_STANDARD && status.state == WIFI_STATE_CONNECTED && status.ip[0]) return;
+	wifi_scan_start();
+}
+
 static void scan_clicked_cb(lv_event_t *e) {
 	(void)e;
 	if (!radio_ready()) {
@@ -597,7 +605,7 @@ static void poll_cb(lv_timer_t *timer) {
 	if (!on) {
 		scanned_since_on = false;
 	} else if (!scanned_since_on && radio_ready()) {
-		wifi_scan_start();
+		automatic_scan();
 		scanned_since_on = true;
 	}
 
@@ -687,7 +695,7 @@ static void screen_loaded_cb(lv_event_t *e) {
 
 	// Arriving on the page is reason enough to start a sweep.
 	if (wifi_get_enabled()) {
-		wifi_scan_start();
+		automatic_scan();
 		scanned_since_on = true;
 	}
 }

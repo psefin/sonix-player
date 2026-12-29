@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1022,6 +1023,33 @@ static void restart_after_oops(void) {
 static int kmsg_fd = -1;
 static bool kmsg_tried;
 
+// Count driver reports before the log's line cap. The watchdog is the only
+// writer; reading these totals never blocks it on the card or the UI.
+static atomic_uint sdio_seq, sdio_header, sdio_bus, kmsg_overruns;
+static atomic_bool kmsg_available;
+
+log_sdio_t log_sdio_stats(void) {
+	return (log_sdio_t){
+		.seq = sdio_seq,
+		.header = sdio_header,
+		.bus = sdio_bus,
+		.overruns = kmsg_overruns,
+		.available = kmsg_available,
+	};
+}
+
+static void count_sdio(const char *text) {
+	const char *sdio = strstr(text, "brcmf_sdio_");
+	if (!sdio) return;
+	if (strstr(sdio, "hdparse: seq ") && strstr(sdio, ": sequence number error")) {
+		sdio_seq++;
+	} else if (strstr(sdio, "hdparse: HW header checksum error")) {
+		sdio_header++;
+	} else if (strstr(sdio, ": sdio error, abort command")) {
+		sdio_bus++;
+	}
+}
+
 // Warnings and worse. Below that the kernel talks about every card and
 // interface that comes and goes.
 #define KMSG_LEVEL_MAX 4
@@ -1042,12 +1070,16 @@ static bool kmsg_copy(void) {
 		// " KEY=value" lines. EPIPE: records were overwritten before this read.
 		ssize_t got = read(kmsg_fd, record, sizeof(record) - 1);
 		if (got < 0) {
-			if (errno == EINTR || errno == EPIPE) {
+			if (errno == EINTR) continue;
+			if (errno == EPIPE) {
+				kmsg_overruns++;
 				continue;
 			}
+			kmsg_available = errno == EAGAIN;
 			break; // EAGAIN: nothing more for now
 		}
 		if (got == 0) {
+			kmsg_available = false;
 			break;
 		}
 		record[got] = '\0';
@@ -1064,6 +1096,8 @@ static bool kmsg_copy(void) {
 		if (sscanf(record, "%d,%*u,%llu", &level, &usec) < 1 || (level & 7) > KMSG_LEVEL_MAX) {
 			continue;
 		}
+		// Only the kernel can use facility zero for /dev/kmsg records.
+		if ((unsigned)level <= KMSG_LEVEL_MAX) count_sdio(text);
 		if (!oops_seen && kernel_died_line(text)) {
 			oops_seen = true;
 			died = true;

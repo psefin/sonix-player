@@ -6,14 +6,20 @@ const path = require('node:path');
 const {execFileSync, execFile} = require('node:child_process');
 const bridge = require('./bridge');
 
-test('Sonix control worker, PCM handoff, idle release and local takeover', async t => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonix-receiver-'));
-    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+function buildReceiver(dir) {
     const binary = path.join(dir, 'sonix-squeezelite');
-    const objects = ['remote/squeezelite', 'remote/roon_ws', 'remote/roon_native', 'core/sha1', 'core/json', 'net/http', 'net/tls'];
+    const objects = ['remote/squeezelite', 'remote/roon_ws', 'remote/roon_native',
+        'remote/roon_diag', 'core/sha1', 'core/json', 'net/netdiag', 'net/linkstats', 'net/http', 'net/tls'];
     execFileSync('gcc', ['-I.', path.join(__dirname, 'receiver_test.c'),
         ...objects.map(x => 'build_host/system/' + x + '.o'), '-lpthread', '-ldl', '-o', binary],
         {cwd: path.resolve(__dirname, '../../sonix-player')});
+    return binary;
+}
+
+test('Sonix control worker, PCM handoff, idle release and local takeover', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonix-receiver-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    const binary = buildReceiver(dir);
     const token = 'a'.repeat(64);
     fs.writeFileSync(path.join(dir, 'sonix-roon.txt'), '127.0.0.1 ' + token);
     const app = bridge(token, 'R3');
@@ -38,11 +44,7 @@ test('native SOOD, registration, subscription, art, controls and persisted autho
     const assert = require('node:assert/strict');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonix-native-'));
     t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-    const binary = path.join(dir, 'sonix-squeezelite');
-    const objects = ['remote/squeezelite', 'remote/roon_ws', 'remote/roon_native', 'core/sha1', 'core/json', 'net/http', 'net/tls'];
-    execFileSync('gcc', ['-I.', path.join(__dirname, 'receiver_test.c'),
-        ...objects.map(x => 'build_host/system/' + x + '.o'), '-lpthread', '-ldl', '-o', binary],
-        {cwd: path.resolve(__dirname, '../../sonix-player')});
+    const binary = buildReceiver(dir);
     const udp = require('node:dgram').createSocket('udp4');
     const server = new (require('ws').Server)({host:'127.0.0.1', port:0, path:'/api'});
     t.after(() => { udp.close(); server.close(); });
@@ -63,6 +65,7 @@ test('native SOOD, registration, subscription, art, controls and persisted autho
         const zone = {zone_id:'z',outputs:[device],is_seek_allowed:true,
             now_playing:{length:120,image_key:'image',three_line:{line1:'曲目'}}};
         const commands = [];
+        let level = 0;
         let stale, duplicate = true, subscription, queueReads = 0;
         function send(id, name, obj, type='application/json') {
             const body = type === 'image/jpeg' ? obj : JSON.stringify(obj);
@@ -77,6 +80,7 @@ test('native SOOD, registration, subscription, art, controls and persisted autho
             switch (head.split('\n')[0].split('/').pop()) {
             case 'info': return send(id,'Success',{core_id:'core'});
             case 'register':
+                assert.ok(req.optional_services.includes('com.roonlabs.browse:1'));
                 assert.equal(req.token,registrations++ ? 'saved' : undefined);
                 send(id,'AwaitingAuthorization',{});
                 return send(id,'Registered',{core_id:'core',token:'saved'});
@@ -84,6 +88,31 @@ test('native SOOD, registration, subscription, art, controls and persisted autho
                 if (round === 2) return send(id,'Subscribed',{zones:[other,zone]});
                 send(id,'Subscribed',{zones:round ? [] : [other,zone]});
                 return send(id,'Changed',{zones_removed:['other']});
+            case 'browse':
+                assert.equal(req.hierarchy,'browse');
+                assert.equal(req.zone_or_output_id,output_id);
+                if (round === 3) return send(id,'InvalidRequest',{});
+                if (req.pop_all) level = 0;
+                else if (req.pop_levels === 1) level--;
+                else if (req.item_key === 'find') {
+                    assert.equal(req.input,'曲 "A"');
+                    level++;
+                } else {
+                    assert.equal(req.item_key,'play"now');
+                    assert.equal(level,1);
+                    return send(id,'Success',{action:'message',message:'Playing'});
+                }
+                return send(id,'Success',{action:'list',list:{level,count:level ? 1 : 17}});
+            case 'load': {
+                assert.equal(req.hierarchy,'browse');
+                assert.equal(req.count,16);
+                assert.equal(req.set_display_offset,req.offset);
+                const items = level ? [{title:'Play now',hint:'action',item_key:'play"now'}] :
+                    req.offset === 16 ? [{title:'Search',input_prompt:{prompt:'Search'},item_key:'find'}] :
+                    Array(16).fill({title:'Heading',hint:'header',item_key:'ignored'});
+                return send(id,'Success',{offset:req.offset,items,
+                    list:{title:level ? 'Results' : 'Library',count:level ? 1 : 17,level}});
+            }
             case 'subscribe_queue':
                 assert.equal(req.zone_or_output_id,output_id);
                 assert.equal(req.max_item_count,32);

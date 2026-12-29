@@ -50,7 +50,7 @@ index f414818..4a2b4c2 100644
  		204800,       // min space
  		flac_open,    // open
 diff --git a/output_stdout.c b/output_stdout.c
-index 6ba4c86..74c2cb7 100644
+index 6ba4c86..e35dff3 100644
 --- a/output_stdout.c
 +++ b/output_stdout.c
 @@ -29,6 +29,8 @@ static log_level loglevel;
@@ -62,17 +62,19 @@ index 6ba4c86..74c2cb7 100644
  extern struct outputstate output;
  extern struct buffer *outputbuf;
  
-@@ -43,6 +45,9 @@ extern u8_t *silencebuf_dsd;
+@@ -43,6 +45,11 @@ extern u8_t *silencebuf_dsd;
  // buffer to hold output data so we can block on writing outside of output lock, allocated on init
  static u8_t *buf;
  static unsigned buffill;
 +static bool has_pcm;
++static unsigned prime_ms = 1250, refill_ms = 1750;
++static unsigned prime_wait = 750, refill_wait = 1200;
 +unsigned sonix_format;
 +unsigned sonix_event = SQ_EVENT(SQ_DISCOVERY, 0);
  static int bytes_per_frame;
  
  static int _stdout_write_frames(frames_t out_frames, bool silence, s32_t gainL, s32_t gainR, u8_t flags,
-@@ -51,6 +56,7 @@ static int _stdout_write_frames(frames_t out_frames, bool silence, s32_t gainL,
+@@ -51,6 +58,7 @@ static int _stdout_write_frames(frames_t out_frames, bool silence, s32_t gainL,
  	u8_t *obuf;
  
  	if (!silence) {
@@ -80,7 +82,7 @@ index 6ba4c86..74c2cb7 100644
  		
  		if (output.fade == FADE_ACTIVE && output.fade_dir == FADE_CROSS && *cross_ptr) {
  			_apply_cross(outputbuf, out_frames, cross_gain_in, cross_gain_out, cross_ptr);
-@@ -100,7 +106,16 @@ static void *output_thread(void *vargp) {
+@@ -100,7 +108,21 @@ static void *output_thread(void *vargp) {
  
  	UNLOCK;
  
@@ -90,14 +92,19 @@ index 6ba4c86..74c2cb7 100644
 +	// while waiting for the decoder, or wait for data beyond EOF.
 +	bool started = false, dry = false, refill = false, waiting = false;
 +	u32_t dry_since = 0, wait_since = 0;
++	u64_t last_bytes = 0;
++	u32_t last_rx = 0, reported = 0;
++	bool watching = false;
  	while (running) {
 +		mutex_lock(streambuf->mutex);
 +		bool live = stream.state == STREAMING_HTTP;
++		u64_t received = stream.bytes;
++		bool room = _buf_space(streambuf) > 0;
 +		mutex_unlock(streambuf->mutex);
  
  		LOCK;
  
-@@ -108,14 +123,62 @@ static void *output_thread(void *vargp) {
+@@ -108,14 +130,83 @@ static void *output_thread(void *vargp) {
  		output.updated = gettime_ms();
  		output.frames_played_dmp = output.frames_played;
  
@@ -108,6 +115,23 @@ index 6ba4c86..74c2cb7 100644
 +		// Keep scheduled starts and gapless transitions on the server clock.
 +		if (output.state == OUTPUT_START_AT) started = true;
 +		bool eligible = live && output.state == OUTPUT_RUNNING && !output.track_start;
++		// Measure gaps only when playback wants more input and the HTTP
++		// reader has space. Ignore pauses, initial buffering and backpressure.
++		bool monitor = eligible && started && room;
++		unsigned gap_event = 0;
++		if (watching && monitor && received == last_bytes) {
++			unsigned gap = now - last_rx;
++			if (gap >= 500 && gap - reported >= 250) {
++				gap_event = SQ_EVENT(reported ? SQ_GAP_UPDATE : SQ_GAP_START, min(gap, 65535u));
++				reported = gap;
++			}
++		} else {
++			if (reported) gap_event = SQ_EVENT(SQ_GAP_UPDATE, min(now - last_rx, 65535u));
++			reported = 0;
++			last_rx = now;
++		}
++		last_bytes = received;
++		watching = monitor;
 +		if (!eligible) {
 +			dry = refill = waiting = false;
 +		} else if (started && !available) {
@@ -118,14 +142,14 @@ index 6ba4c86..74c2cb7 100644
 +			dry = false;
 +		}
  
-+		unsigned target = output.current_sample_rate * (refill ? 1750u : 1250u) / 1000;
++		unsigned target = output.current_sample_rate * (refill ? refill_ms : prime_ms) / 1000;
 +		bool hold = eligible && (!started || refill) && available < target;
 +		if (hold && available) {
 +			// A paced sender may never reach the target. Bound the extra
 +			// delay from the first available frame, even after a long outage.
 +			if (!waiting) wait_since = now;
 +			waiting = true;
-+			if (now - wait_since >= (refill ? 1200u : 750u)) hold = false;
++			if (now - wait_since >= (refill ? refill_wait : prime_wait)) hold = false;
 +		}
 +		if (!hold) waiting = refill = false;
 +
@@ -153,6 +177,10 @@ index 6ba4c86..74c2cb7 100644
 +		// Sonix owns the device clock. Distinguish generated silence from
 +		// silent music and pace idle output here while the DAC is closed.
 +		if ((buffill || hold) && rate) {
++			if (gap_event) {
++				u32_t message[] = { gap_event, 0 };
++				if (fwrite(message, sizeof(message), 1, stdout) != 1) _exit(1);
++			}
 +			u32_t header[] = { has_pcm ? rate : event, has_pcm ? SQ_BLOCK(ms, buffill) : 0 };
 +			if (fwrite(header, sizeof(header), 1, stdout) != 1 ||
 +				(has_pcm && fwrite(buf, bytes_per_frame, buffill, stdout) != buffill) ||
@@ -164,10 +192,19 @@ index 6ba4c86..74c2cb7 100644
  
  	}
  
-@@ -138,8 +201,10 @@ void output_init_stdout(log_level level, unsigned output_buf_size, char *params,
+@@ -138,8 +229,19 @@ void output_init_stdout(log_level level, unsigned output_buf_size, char *params,
  
  	memset(&output, 0, sizeof(output));
  
++	if (params) {
++		if (!strcmp(params, "32:high")) {
++			prime_ms = 2500; refill_ms = 3000;
++			prime_wait = 2000; refill_wait = 2500;
++		} else if (!strcmp(params, "32:max")) {
++			prime_ms = 4000; refill_ms = 5000;
++			prime_wait = 3500; refill_wait = 4500;
++		}
++	}
 +	// Fixed-volume servers may never send audg. Subsequent audg (including mute) wins.
 +	output.gainL = output.gainR = FIXED_ONE;
  	output.format = S32_LE;

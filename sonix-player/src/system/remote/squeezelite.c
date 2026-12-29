@@ -1,4 +1,6 @@
+#include "src/system/net/linkstats.h"
 #include "roon_native.h"
+#include "roon_diag.h"
 #include "sq_protocol.h"
 #include "src/system/audio/audio.h"
 #include "src/system/audio/usbdac.h"
@@ -63,8 +65,10 @@ bool sq_available(void) { return access(CLIENT, X_OK) == 0; }
 // Only the receiver thread opens/closes the external PCM. The control
 // connection can time out independently without starving the audio pipe.
 static atomic_bool enabled, busy;
-static atomic_int rate;
-static atomic_uint stage, reserve_ms, refills;
+static atomic_int rate, profile;
+
+sq_mode_t sq_mode(void) { return profile; }
+static atomic_uint stage, reserve_ms;
 static _Atomic(const char *) api = "Roon Remote";
 
 const char *sq_api_status(void) { return api; }
@@ -74,6 +78,14 @@ static void report(unsigned event) {
 	if ((old >> 16) != (event >> 16) || (old != event && (event >> 16) < 0x8000u + SQ_PRIMING)) {
 		fprintf(stderr, "sonix-sq: stage=%u detail=%u\n", (event >> 16) & 0x7fff, event & 65535);
 	}
+}
+
+int sq_buffer_ms(void) {
+	unsigned event = stage;
+	unsigned code = (event >> 16) & 0x7fff;
+	if (!enabled) return -1;
+	if (code == SQ_REFILL || code == SQ_PRIMING) return (int)(event & 65535);
+	return rate && code == SQ_READY ? (int)reserve_ms : -1;
 }
 
 void sq_audio_status(char *out, size_t size) {
@@ -90,7 +102,7 @@ void sq_audio_status(char *out, size_t size) {
 		return;
 	}
 	if (hz) {
-		snprintf(out, size, "PCM %d Hz · %u ms · Refill %u", hz, (unsigned)reserve_ms, (unsigned)refills);
+		snprintf(out, size, "PCM %d Hz · %u ms · Refill %u", hz, (unsigned)reserve_ms, linkstats_get().refills);
 		return;
 	}
 	const char *label;
@@ -283,9 +295,14 @@ static void playback(int fd) {
 		unsigned hz = header[0], frames = header[1] & 0xffffu;
 		if (frames) reserve_ms = header[1] >> 16;
 		if (!frames && (hz & 0x80000000u)) {
+			unsigned event = (hz >> 16) & 0x7fff;
+			if (event == SQ_GAP_START || event == SQ_GAP_UPDATE) {
+				linkstats_gap(event == SQ_GAP_START, hz & 65535);
+				continue;
+			}
 			if (previous != hz) {
 				if (((hz >> 16) & 0x7fff) == SQ_REFILL && ((previous >> 16) & 0x7fff) != SQ_REFILL)
-					refills++;
+					linkstats_refill();
 				previous = hz;
 				played = false;
 				report(hz);
@@ -356,14 +373,18 @@ static void *receiver(void *unused) {
 		report(SQ_EVENT(SQ_EXITED, 0));
 		goto cleanup;
 	}
+	static const char *const formats[] = {"32", "32:high", "32:max"};
+	// At 192 kHz stereo S32 the five-second reserve needs 7,680,000 bytes.
+	static const char *const buffers[] = {"1024:3072", "1024:5120", "1024:8192"};
+	sq_mode_t mode = sq_mode();
 	pid_t pid = fork();
 	if (!pid) {
 		prctl(PR_SET_PDEATHSIG, SIGKILL);
 		if (getppid() != parent || dup2(fd[1], STDOUT_FILENO) < 0) _exit(127);
 		// Do not keep the SD card, local PCM or other services open.
 		for (int i = 3; i < limit; i++) close(i);
-		execl(path, "sonix-squeezelite", "-n", "Sonix R3 Pro II", "-o", "-", "-a", "32",
-			  "-c", "pcm,flac", "-r", "44100,48000,88200,96000,176400,192000", "-b", "1024:3072", (char *)NULL);
+		execl(path, "sonix-squeezelite", "-n", "Sonix R3 Pro II", "-o", "-", "-a", formats[mode],
+			  "-c", "pcm,flac", "-r", "44100,48000,88200,96000,176400,192000", "-b", buffers[mode], (char *)NULL);
 		_exit(127);
 	}
 	close(fd[1]);
@@ -371,12 +392,14 @@ static void *receiver(void *unused) {
 	if (pid > 0) {
 		pthread_t thread;
 		bool started = !pthread_create(&thread, NULL, control, NULL);
+		roon_diag_start();
 		playback(fd[0]);
 		unsigned last = (stage >> 16) & 0x7fff;
 		if (enabled && last != SQ_DAC_ERROR && last != SQ_WRITE_ERROR && last != SQ_BUSY)
 			report(SQ_EVENT(SQ_EXITED, 0));
 		enabled = false;
 		kill(pid, SIGKILL);
+		roon_diag_stop();
 		while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 		if (started) pthread_join(thread, NULL);
 	}
@@ -395,25 +418,29 @@ done:
 	queued = 0;
 	pthread_mutex_unlock(&lock);
 	enabled = false;
+	linkstats_end();
 	busy = false;
 	return NULL;
 }
 
-bool sq_enable(bool on, const char *root) {
+bool sq_enable(bool on, const char *root, sq_mode_t mode) {
 	if (!on) {
 		enabled = false;
 		return true;
 	}
-	if (!sq_available() || airplay_get_enabled() || airplay_running() || usbdac_is_active() || btreceiver_is_active() ||
+	if ((unsigned)mode >= SQ_MODES || !sq_available() || airplay_get_enabled() || airplay_running() || usbdac_is_active() || btreceiver_is_active() ||
 		atomic_exchange(&busy, true)) return false;
 	snprintf(config, sizeof(config), "%s/sonix-roon.txt", root ? root : "");
 	api = "Roon Remote · Audio only";
 	stage = SQ_EVENT(SQ_DISCOVERY, 0);
-	reserve_ms = refills = 0;
+	reserve_ms = 0;
+	profile = mode;
+	linkstats_begin();
 	enabled = true;
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, receiver, NULL)) {
 		enabled = false;
+		linkstats_end();
 		busy = false;
 		return false;
 	}

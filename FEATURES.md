@@ -156,6 +156,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 
 ## Wireless
 
+- **Roon (R3 Pro II)** - enable Squeezelite to play from a Roon Server with Squeezebox support. Roon settings let you choose a buffering mode and compare playback interruptions with Wi-Fi, TCP and SDIO errors. Optional network logging saves `roon-wifi.csv` to the root of the microSD card while the receiver is running. Logging starts off and turns off on reboot, card removal or USB storage export.
 - **Wi-Fi** - see the networks around you, connect, forget, and see the details of the one you are on.
 - **Bluetooth headphones and speakers** - pair, connect and forget. The best codec your device supports is chosen by itself, and you can see the list. The volume can be synced with the headphones, and you can rename your paired devices.
 - **AirPods** - battery for each earbud and the case, and noise control (off, noise cancellation, transparency, adaptive). You choose which modes the stem switches between.
