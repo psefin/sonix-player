@@ -359,12 +359,6 @@ static bool valid(unsigned token) {
 	return ok && writable();
 }
 
-static long long now_ms(void) {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 static void publish(const char *path) {
 	pthread_mutex_lock(&guard);
 	snprintf(ready_path, sizeof(ready_path), "%s", path);
@@ -387,7 +381,59 @@ static long consumption(const unsigned char *p, long total) {
 	return (long long)total * rate / samples;
 }
 
-static void save_art(const char *path, int album, unsigned token) {
+// Skip tags and embedded artwork before counting buffered audio. Keep
+// only the prefix and one block header even for multi-megabyte pictures.
+typedef struct {
+	unsigned char head[32], header[4];
+	long block, audio;
+	bool mp3;
+} startup_t;
+
+static bool buffered(startup_t *s, const unsigned char *buf, int n, long done, long total) {
+	long start = done - n;
+	if (start < 32)
+		memcpy(s->head + start, buf, n < 32 - start ? n : 32 - start);
+	if (s->mp3) {
+		if (done < 10)
+			return false;
+		if (s->audio < 0) {
+			s->audio = 0;
+			if (!memcmp(s->head, "ID3", 3)) {
+				s->audio = 10;
+				for (int i = 6; i < 10; i++)
+					s->audio += (long)(s->head[i] & 127) << (7 * (9 - i));
+			}
+		}
+		return done - s->audio >= 48 * 1024;
+	}
+	if (done < 4)
+		return false;
+	if (memcmp(s->head, "fLaC", 4))
+		s->audio = 0;
+	while (s->audio < 0 && s->block < done) {
+		// A header may span several HTTP reads.
+		long from = start > s->block ? start : s->block;
+		long have = done - s->block < 4 ? done - s->block : 4;
+		memcpy(s->header + (from - s->block), buf + (from - start), s->block + have - from);
+		if (have < 4)
+			return false;
+		long len = (s->header[1] << 16) | (s->header[2] << 8) | s->header[3];
+		if (len > total - s->block - 4) {
+			s->block = total;
+			return false;
+		}
+		s->block += 4 + len;
+		if (s->header[0] & 128)
+			s->audio = s->block;
+	}
+	if (s->audio < 0 || done < 32)
+		return false;
+	long rate = consumption(s->head, total);
+	long lead = rate < 96 * 1024 ? 96 * 1024 : rate > 256 * 1024 ? 256 * 1024 : rate;
+	return done - s->audio >= lead;
+}
+
+static void save_art(const char *path, int album, unsigned token, bool cached_only) {
 	char file[544];
 	snprintf(file, sizeof(file), "%s", path);
 	strcpy(strrchr(file, '/') + 1, "cover.jpg");
@@ -398,7 +444,7 @@ static void save_art(const char *path, int album, unsigned token) {
 		return;
 	char *data = NULL;
 	size_t size;
-	if (dav_cover(album, &data, &size)) {
+	if (dav_cover(album, &data, &size, cached_only)) {
 		pthread_mutex_lock(&disk);
 		if (valid(token)) {
 			FILE *f = fopen(file, "wb");
@@ -437,13 +483,16 @@ static bool download(const char *path, bool pin, unsigned token) {
 	struct stat st;
 	if (bytes > 0 && !stat(path, &st) && st.st_size == bytes) {
 		bool ok = mark(path, bytes, pin, NULL);
-		if (ok)
+		if (ok) {
 			publish(path);
+			if (pin)
+				save_art(path, album, token, false);
+		}
 		return ok;
 	}
 	if (!c.origin[0])
 		return false;
-	save_art(path, album, token);
+
 	http_stream_t stream;
 	if (!valid(token) || !dav_stream(&c, remote, &stream, 0))
 		return false;
@@ -465,10 +514,14 @@ static bool download(const char *path, bool pin, unsigned token) {
 		http_stream_close(&stream);
 		return false;
 	}
-	unsigned char buf[32768], head[32] = {0};
-	long done = 0, need = total;
+	// Never wait for a cover request before opening the audio connection.
+	save_art(path, album, token, true);
+	unsigned char buf[32768];
+	long done = 0;
+	startup_t startup = {.block = 4, .audio = -1, .mp3 = has_extension(path, ".mp3")};
+	bool streamable = startup.mp3 || has_extension(path, ".flac");
 	bool started = false, ok = true;
-	long long start = now_ms();
+
 	int retries = 0;
 	while (done < total && valid(token)) {
 		pthread_mutex_lock(&guard);
@@ -494,8 +547,6 @@ static bool download(const char *path, bool pin, unsigned token) {
 			ok = false;
 			break;
 		}
-		if (done < 32)
-			memcpy(head + done, buf, n < 32 - done ? n : 32 - done);
 		pthread_mutex_lock(&disk);
 		ok = valid(token) && fwrite(buf, 1, n, f) == (size_t)n && fflush(f) == 0;
 		pthread_mutex_unlock(&disk);
@@ -506,19 +557,9 @@ static bool download(const char *path, bool pin, unsigned token) {
 		pthread_mutex_lock(&guard);
 		progress.percent = (long long)done * 100 / total;
 		pthread_mutex_unlock(&guard);
-		if (!started && done >= 512 * 1024 && has_extension(path, ".flac")) {
-			long rate = consumption(head, total);
-			long long elapsed = now_ms() - start;
-			if (rate > 0 && elapsed > 0) {
-				long long speed = (long long)done * 1000 / elapsed;
-				long long cushion = (long long)rate * 15;
-				long long deficit = total - (long long)total * (speed * 8 / 10) / rate;
-				need = deficit > 0 ? deficit + cushion : cushion;
-				if (done >= need && valid(token)) {
-					started = true;
-					publish(path);
-				}
-			}
+		if (!started && streamable && buffered(&startup, buf, n, done, total) && valid(token)) {
+			started = true;
+			publish(path);
 		}
 	}
 	http_stream_close(&stream);
@@ -533,6 +574,8 @@ static bool download(const char *path, bool pin, unsigned token) {
 	if (!ok && writable() && safe_path(path) && !growfile_is_growing(path))
 		unlink(path);
 	pthread_mutex_unlock(&disk);
+	if (ok && pin)
+		save_art(path, album, token, false);
 	if (ok && !started)
 		publish(path);
 	return ok;
@@ -757,7 +800,7 @@ bool dav_picture(int album, char **data, size_t *size) {
 	dav_album_t a;
 	if (!dav_albums(album, 1, &a))
 		return false;
-	if (a.cover && dav_cover(album, data, size))
+	if (a.cover && dav_cover(album, data, size, false))
 		return true;
 	free(*data);
 	*data = NULL;

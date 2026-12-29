@@ -13,6 +13,7 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/device/system.h"
 #include "src/system/net/wifi.h"
 #include "src/system/net/wifitransfer.h"
 #include "src/system/playback/device_state.h"
@@ -37,6 +38,7 @@ static lv_obj_t *values[4], *seek, *prev, *next, *lines[TRACK_PAGE], *test_row;
 static int last_position = -1;
 static lv_obj_t *star_row, *pin_row, *transfer, *options, *source_btn, *order_btn, *layout_btn, *quota_btn, *empty_label, *detail_image, *detail_info;
 static cover_image_t detail_art;
+static char detail_key[80];
 static bool detail_pending;
 static int mode = 1, sort, columns = 2, limit_mb;
 static const char *const modes[] = {"podcast_filter_all", "dav_name", "system_sd_card", "favourites", "dav_offline"};
@@ -62,7 +64,7 @@ typedef struct {
 	lv_obj_t *box, *art, *title, *sub;
 	cover_image_t image;
 	int id, album;
-	char local[512];
+	char local[512], art_key[80];
 	lv_obj_t *bg;
 	bool pending;
 } tile_t;
@@ -75,8 +77,6 @@ static void prefetch(void) {
 }
 
 static bool prepare_track(const char *path) {
-	if (waiting[0])
-		toast_busy_end();
 	waiting[0] = 0;
 	dav_protect(path);
 	if (!dav_owned(path))
@@ -88,7 +88,6 @@ static bool prepare_track(const char *path) {
 	device_state_stop();
 	if (dav_fetch(path, true)) {
 		snprintf(waiting, sizeof(waiting), "%s", path);
-		toast_busy_dismissable("dlna_downloading_the_track");
 	} else
 		gui_notify_popup("download_failed");
 	return false;
@@ -109,8 +108,6 @@ static void downloaded(void *arg) {
 		if (!strcmp(st.current_file, ev->path))
 			gui_notify_popup("download_failed");
 	} else if (!strcmp(waiting, ev->path)) {
-		if (waiting[0])
-			toast_busy_end();
 		waiting[0] = 0;
 		char path[512];
 		if (!ev->ok)
@@ -273,6 +270,7 @@ static void select_album(lv_event_t *e) {
 		gui_notify_popup("browser_open_failed");
 		return;
 	}
+	snprintf(detail_key, sizeof(detail_key), "%d:%u:%s", selected, revision, a.art_key);
 	track_count = a.tracks;
 	lv_label_set_text(settingsrow_page_title(tracks), a.title);
 	refresh_detail();
@@ -280,13 +278,66 @@ static void select_album(lv_event_t *e) {
 	switch_screen(tracks);
 }
 
+// Only detached tiles occupy this cache. Move the pixel buffer back
+// into a visible tile on a hit, without allocating or copying it.
+#define RECENT_COUNT 48
+#define RECENT_BYTES (2 * 1024 * 1024)
+static struct {
+	char key[80];
+	int side;
+	cover_image_t image;
+} recent[RECENT_COUNT];
+static int used;
+static size_t pixel_bytes;
+static void remove_recent(int i, cover_image_t *out) {
+	pixel_bytes -= recent[i].image.dsc.data_size;
+	if (out)
+		*out = recent[i].image;
+	else
+		cover_free(&recent[i].image);
+	used--;
+	memmove(recent + i, recent + i + 1, (used - i) * sizeof(recent[0]));
+	memset(&recent[used], 0, sizeof(recent[0]));
+}
+static void remember(tile_t *t) {
+	size_t bytes = t->image.dsc.data_size;
+	if (!t->art_key[0] || !bytes || bytes > RECENT_BYTES)
+		return;
+	while (used >= RECENT_COUNT || pixel_bytes + bytes > RECENT_BYTES)
+		remove_recent(0, NULL);
+	strcpy(recent[used].key, t->art_key);
+	recent[used].side = t->image.dsc.header.w;
+	recent[used++].image = t->image;
+	pixel_bytes += bytes;
+	memset(&t->image, 0, sizeof(t->image));
+}
+static bool recall(tile_t *t) {
+	for (int i = used - 1; i >= 0; i--) {
+		if (recent[i].side == side && !strcmp(t->art_key, recent[i].key)) {
+			remove_recent(i, &t->image);
+			lv_image_set_src(t->art, &t->image.dsc);
+			return true;
+		}
+	}
+	return false;
+}
 static bool load_cover(const char *key, int size, cover_image_t *image) {
 	if (key[0] == '/')
 		return cover_load_for_file(key, size, size, COVER_FIT_COVER, image);
+	int album;
+	unsigned rev;
+	char hash[33], cache[64];
+	if (sscanf(key, "%d:%u:%32s", &album, &rev, hash) != 3 || rev != dav_state().revision)
+		return false;
+	snprintf(cache, sizeof(cache), "dav:%s:%d", hash, size);
+	if (cover_remote_cached(cache, image))
+		return true;
 	char *data = NULL;
 	size_t len = 0;
-	bool found = dav_picture(atoi(key), &data, &len) && cover_load_image_memory(data, len, size, size, COVER_FIT_COVER, image);
+	bool found = dav_picture(album, &data, &len) && cover_load_image_memory(data, len, size, size, COVER_FIT_COVER, image);
 	free(data);
+	if (found && rev == dav_state().revision && storage_sd_ready() && storage_sd_writable())
+		cover_remote_store(cache, image);
 	return found;
 }
 
@@ -294,6 +345,8 @@ static void release(int i) {
 	tile_t *t = &tiles[i];
 	qobuzart_release(&tiles, i);
 	lv_image_set_src(t->art, &icon_music_note);
+	remember(t);
+	t->art_key[0] = 0;
 	cover_free(&t->image);
 	t->pending = false;
 	t->id = -1;
@@ -413,10 +466,11 @@ static void fill(int start) {
 				continue;
 			lv_label_set_text(t->title, a.title);
 			tile_sub(t, &a);
-			char key[32];
-			snprintf(key, sizeof(key), "%d", t->album);
-			qobuzart_request_with(&tiles, slot, key, side, load_cover);
-			t->pending = true;
+			snprintf(t->art_key, sizeof(t->art_key), "%d:%u:%s", t->album, revision, a.art_key);
+			if (!recall(t)) {
+				qobuzart_request_with(&tiles, slot, t->art_key, side, load_cover);
+				t->pending = true;
+			}
 		}
 		lv_obj_set_hidden(t->box, false);
 	}
@@ -492,9 +546,12 @@ static void tick(lv_timer_t *t) {
 			return;
 		}
 		dav_transfer_t d = dav_transfer();
-		if (d.active) {
+		if (d.active && (d.offline || waiting[0])) {
 			active = true;
-			lv_label_set_text_fmt(transfer, "%s %d / %d  ·  %d%%", tr("podcast_downloading"), d.current, d.count ? d.count : 1, d.percent);
+			if (!d.offline)
+				lv_label_set_text(transfer, tr("loading"));
+			else
+				lv_label_set_text_fmt(transfer, "%s %d / %d  ·  %d%%", tr("podcast_downloading"), d.current, d.count ? d.count : 1, d.percent);
 			lv_obj_set_hidden(transfer, false);
 			if (d.offline)
 				lv_label_set_text(settingsrow_name_label(pin_row), tr("cancel"));
@@ -909,9 +966,7 @@ static void build_wall(void) {
 
 static void loaded(lv_event_t *e) {
 	if (lv_screen_active() == tracks) {
-		char key[32];
-		snprintf(key, sizeof(key), "%d", selected);
-		qobuzart_request_with(&detail_art, 0, key, 180, load_cover);
+		qobuzart_request_with(&detail_art, 0, detail_key, 180, load_cover);
 		detail_pending = true;
 	}
 	if (lv_screen_active() == wall) {

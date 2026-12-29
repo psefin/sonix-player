@@ -16,12 +16,14 @@
 static char *root;
 static bool mounted = true;
 static int fault;
+static int quick, received, first_ready;
+static unsigned char sample[512 * 1024];
 static int art_requests, requests, streams, resumed, played;
 bool storage_sd_ready(void) { return mounted; }
 bool storage_sd_writable(void) { return mounted; }
 const char *storage_sd_root(void) { return root; }
 void thread_be_background(const char *name) {}
-bool playlist_is_playable_file(const char *name) { return strstr(name, ".flac") || strstr(name, ".dsf"); }
+bool playlist_is_playable_file(const char *name) { return strstr(name, ".mp3") || strstr(name, ".flac") || strstr(name, ".dsf"); }
 
 static void resource(FILE *f, const char *path, bool dir) {
 	fprintf(f,
@@ -33,7 +35,7 @@ static void resource(FILE *f, const char *path, bool dir) {
 bool http_file_open(http_stream_t *st, const char *url, int timeout, const char *auth, long offset) {
 	assert(strstr(auth, "Basic dTpw"));
 	memset(st, 0, sizeof(*st));
-	st->content_length = 65536 - offset;
+	st->content_length = (quick ? (long)sizeof(sample) : 65536) - offset;
 	streams++;
 	if (offset)
 		resumed++;
@@ -42,6 +44,15 @@ bool http_file_open(http_stream_t *st, const char *url, int timeout, const char 
 int http_stream_read(http_stream_t *st, void *buf, int n) {
 	if (streams == 1 && st->lead_pos)
 		return -1;
+	if (quick) {
+		if (received < 48)
+			n = 1;
+		if (n > (int)sizeof(sample) - received)
+			n = sizeof(sample) - received;
+		memcpy(buf, sample + received, n);
+		received += n;
+		return n;
+	}
 	memset(buf, 1, n);
 	st->lead_pos += n;
 	return n;
@@ -56,6 +67,10 @@ bool albumart_faulted(const albumart_t *a) { return false; }
 void albumart_free(albumart_t *a) {}
 static void ready(const char *path, bool ok) {
 	assert(ok);
+	if (quick) {
+		assert(!first_ready);
+		first_ready = received;
+	}
 	played++;
 }
 static void wait_media(void) {
@@ -99,7 +114,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 		if (fault == 3)
 			dav_card_release();
 		for (int i = 0; i < 12; i++) {
-			snprintf(item, sizeof(item), "%s%02d.%s", path, i, i ? "flac" : "dsf");
+			snprintf(item, sizeof(item), "%s%02d.%s", path, i, i == 2 ? "mp3" : i ? "flac" : "dsf");
 			resource(f, item, false);
 		}
 		snprintf(item, sizeof(item), "%sother.png", path);
@@ -149,7 +164,7 @@ int main(int argc, char **argv) {
 	for (int i = 0; i < 2; i++) {
 		char *data = NULL;
 		size_t len;
-		assert(dav_cover(9999, &data, &len) && len == 5);
+		assert(dav_cover(9999, &data, &len, i != 0) && len == 5);
 		free(data);
 	}
 	assert(art_requests == 1);
@@ -163,6 +178,25 @@ int main(int argc, char **argv) {
 	assert(dav_fetch(q.paths[0], true));
 	wait_media();
 	assert(played == 1 && resumed == 1 && dav_playable(q.paths[0]));
+	// The second FLAC block carries 128 KiB of artwork. Deliver the
+	// headers byte by byte to exercise split reads.
+	quick = 1;
+	memcpy(sample, "fLaC", 4);
+	sample[7] = 34;
+	sample[42] = 0x86;
+	sample[43] = 2;
+	assert(dav_fetch(q.paths[1], true));
+	wait_media();
+	assert(first_ready >= 46 + 224 * 1024 && first_ready < 46 + 256 * 1024);
+	received = first_ready = 0;
+	memset(sample, 0, sizeof(sample));
+	memcpy(sample, "ID3", 3);
+	sample[7] = 8;
+	assert(dav_fetch(q.paths[2], true));
+	wait_media();
+	assert(first_ready >= 10 + 176 * 1024 && first_ready < 10 + 208 * 1024);
+	quick = 0;
+	puts("PASS early FLAC and MP3 playback after large artwork and split headers");
 	assert(dav_star(9999, true));
 	dav_view_t view;
 	assert(dav_view("Example", 1, 1, &view) && view.count == 1 && view.ids[0] == 9999);

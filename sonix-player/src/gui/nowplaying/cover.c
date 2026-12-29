@@ -2266,6 +2266,15 @@ static cover_build_t thumb_load_uncached(const char *path, bool is_dir, int size
 	return build_from_sources(path, is_dir, &req, 1, out);
 }
 
+bool cover_remote_cached(const char *key, cover_image_t *out) {
+	bool found = false;
+	return thumb_db_load(key, out, &found) && found;
+}
+void cover_remote_store(const char *key, const cover_image_t *img) {
+	if (img->pixels)
+		thumb_db_store(key, img, true);
+}
+
 bool cover_thumb_cached(const char *path, int size, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
 

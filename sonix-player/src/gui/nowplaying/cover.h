@@ -195,6 +195,11 @@ void cover_set_backdrop_light(bool light);
 void cover_set_backdrop_upright(bool upright);
 
 // ---------------------------------------------------------------------------
+// Scaled remote images share the thumbnail database. The caller supplies
+// a namespaced source identifier including the requested size.
+bool cover_remote_cached(const char *key, cover_image_t *out);
+void cover_remote_store(const char *key, const cover_image_t *img);
+
 // Browser thumbnails
 //
 // The browser owns each thumbnail and frees it the moment its row leaves the

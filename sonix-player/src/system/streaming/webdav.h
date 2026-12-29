@@ -9,7 +9,7 @@ typedef struct {
 } dav_account_t;
 
 typedef struct {
-	char title[256], parent[256];
+	char title[256], parent[256], art_key[33];
 	bool pinned, starred;
 	int year;
 	int tracks;
@@ -39,6 +39,6 @@ void dav_card_release(void);
 int dav_count(void);
 int dav_albums(int first, int limit, dav_album_t *out);
 int dav_tracks(int album, int first, int limit, char names[][256]);
-bool dav_cover(int album, char **data, size_t *size);
+bool dav_cover(int album, char **data, size_t *size, bool cached_only);
 
 #endif

@@ -474,7 +474,14 @@ int dav_count(void) {
 
 int dav_albums(int first, int limit, dav_album_t *out) {
 	sqlite3 *db = reader();
-	sqlite3_stmt *s = prepare(db, "SELECT path,tracks,cover FROM albums WHERE id>=? ORDER BY id LIMIT ?");
+	char account[MD5_HEX_LEN];
+	pthread_mutex_lock(&lock);
+	strcpy(account, source);
+	pthread_mutex_unlock(&lock);
+	sqlite3_stmt *s = prepare(db, "SELECT a.path,a.tracks,a.cover,coalesce(f.etag,'') FROM albums a LEFT JOIN folders f ON f.path=a.path WHERE a.id>=? ORDER BY a.id LIMIT ?");
+	// The first index format has no folder validators.
+	if (!s)
+		s = prepare(db, "SELECT path,tracks,cover,'' FROM albums WHERE id>=? ORDER BY id LIMIT ?");
 	int n = 0;
 	if (s) {
 		sqlite3_bind_int(s, 1, first + 1);
@@ -485,8 +492,11 @@ int dav_albums(int first, int limit, dav_album_t *out) {
 			char *base = strrchr(path, '/');
 			if (!base)
 				break;
-			*base++ = 0;
 			dav_album_t *a = &out[n++];
+			char material[2 * DAV_PATH + 320];
+			snprintf(material, sizeof(material), "%s\n%s\n%s\n%s", account, path, sqlite3_column_text(s, 2), sqlite3_column_text(s, 3));
+			md5_hex(material, strlen(material), a->art_key);
+			*base++ = 0;
 			snprintf(a->title, sizeof(a->title), "%s", *base ? base : "/");
 			char *parent = strrchr(path, '/');
 			snprintf(a->parent, sizeof(a->parent), "%s", parent ? parent + 1 : "");
@@ -517,7 +527,7 @@ int dav_tracks(int album, int first, int limit, char names[][256]) {
 
 // A direct-mapped cache has a fixed upper bound and needs no directory scan.
 // The full key inside each slot distinguishes collisions and account changes.
-bool dav_cover(int album, char **data, size_t *size) {
+bool dav_cover(int album, char **data, size_t *size, bool cached_only) {
 	*data = NULL;
 	*size = 0;
 	pthread_mutex_lock(&lock);
@@ -565,7 +575,7 @@ bool dav_cover(int album, char **data, size_t *size) {
 		fclose(f);
 	}
 	pthread_mutex_unlock(&io);
-	if (ok || rev != dav_state().revision)
+	if (ok || cached_only || rev != dav_state().revision)
 		goto end;
 	int status = 0;
 	ok = dav_request(&c, path, false, data, size, &status);
